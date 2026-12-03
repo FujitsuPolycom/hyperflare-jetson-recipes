@@ -23,7 +23,7 @@ def test_all_native_sources_live_inside_package_and_match_package_data():
         if p.is_file()
     )
     cuda_files = [p for p in native_files if p.endswith((".cu", ".cuh"))]
-    assert len(cuda_files) == 20
+    assert len(cuda_files) == 22
     assert "csrc/fa2_sm87/NOTICE" in native_files
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -36,7 +36,9 @@ def test_all_native_sources_live_inside_package_and_match_package_data():
 
 def test_component_loaders_resolve_packaged_csrc_paths():
     expected = [
+        CSRC_ROOT / "inkling2_sm87_ops.cu",
         CSRC_ROOT / "pq2_q8_ops.cu",
+        CSRC_ROOT / "ptq1_0_moe_ops.cu",
         CSRC_ROOT / "ptq1_0_ops.cu",
         CSRC_ROOT / "vit_q2q4_ops.cu",
         CSRC_ROOT / "fa2_sm87" / "fa2_sm87_ops.cu",
