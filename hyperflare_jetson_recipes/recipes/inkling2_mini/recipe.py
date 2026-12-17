@@ -22,7 +22,9 @@ VISION_SLOT_BYTES = FEATURES * 2_304 * 2
 VISION_INPUT_BYTES = PATCHES * (1200 * 4 + 4 * 8 + 4 * 4 + 2 * 8) + 128
 # Q4_0 vision tower weights (174.34 MiB -> ~183 MB).
 VISION_TOWER_BYTES = 185_000_000
-VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES
+# Peak vision4096 CUDA graph_pool scratch reclaimed when exported with --no-vision / --language-model-only.
+VISION_GRAPH_SCRATCH_BYTES = 50 << 20
+VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES + VISION_GRAPH_SCRATCH_BYTES
 
 
 def prepare(
@@ -71,7 +73,8 @@ RECIPE = Recipe(
             revision="c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
             architecture="Inkling2LoopForConditionalGeneration",
             stored_bytes=9_206_883_840,
-            device_bytes=6_350_000_000,
+            # Text-only trunk weights; RankCosts.vision_bytes adds VISION_BYTES when vision is enabled.
+            device_bytes=6_165_000_000,
             draft_bytes=215_000_000,
             expansion_bytes=128_000_000,
         ),
@@ -95,6 +98,7 @@ RECIPE = Recipe(
     verification_rows=0,
     benchmark_world_sizes=(1,),
     max_images=MAX_IMAGES,
+    benchmark_language_model_only=True,
     image_bytes=16 << 20,
     ranks=MappingProxyType({
         1: RankCosts(

@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for Inkling-2-Mini CLI parameter resolution and --no-vision contract behavior."""
+
+from __future__ import annotations
+
+import argparse
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext
+
+from hyperflare_jetson_recipes.recipes.inkling2_mini import contract as inkling2_contract
+from hyperflare_jetson_recipes.recipes.inkling2_mini.config import Inkling2MiniConfig, LoopConfig
+from hyperflare_jetson_recipes.recipes.inkling2_mini.frontend import IMAGE_TOKEN_ID
+from hyperflare_jetson_recipes.recipes.inkling2_mini.pool import ContinuationPool, continuation_layout, page_specs
+from hyperflare_jetson_recipes.recipes.inkling2_mini.recipe import RECIPE
+
+
+def _resolve_cli(argv: list[str]):
+    params = RECIPE.parameters
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=params, defaults=params)
+    parser = argparse.ArgumentParser(add_help=False)
+    params.add_arguments(parser, ctx, include_multi_host=False)
+    args = parser.parse_args(argv)
+    return params.resolve(args, None, RECIPE.checkpoints[0].alias, ctx)
+
+
+def test_inkling2_parameters_no_vision_and_language_model_only():
+    default = _resolve_cli([])
+    assert default.enable_vision is True
+    assert default.vision is not None
+    assert default.vision.language_model_only is False
+
+    no_vision = _resolve_cli(["--no-vision"])
+    assert no_vision.enable_vision is False
+    assert no_vision.vision is not None
+    assert no_vision.vision.language_model_only is True
+    assert no_vision.vision.image_concurrency is None
+
+    lm_only = _resolve_cli(["--language-model-only"])
+    assert lm_only.enable_vision is False
+    assert lm_only.vision is not None
+    assert lm_only.vision.language_model_only is True
+
+    with pytest.raises(UsageError, match="--image-concurrency"):
+        _resolve_cli(["--no-vision", "--image-concurrency", "1"])
+
+
+def test_inkling2_contract_prepare_vision_false_omits_vision_and_rejects_image_token():
+    cfg = Inkling2MiniConfig(
+        name="Inkling-2-Mini",
+        architecture="inkling2_loop_ptq1_fwht128",
+        hidden=2304,
+        intermediate=1152,
+        layers=24,
+        num_heads=24,
+        num_kv_heads=8,
+        head_dim=128,
+        d_rel=16,
+        rel_extent=1024,
+        sliding_window=1024,
+        local_layers=frozenset(i for i in range(24) if i % 6 != 5),
+        num_experts=128,
+        experts_per_token=8,
+        route_scale=8.0,
+        mlp_gate_softcap=4.0,
+        mlp_up_softcap=25.0,
+        final_logit_softcapping=30.0,
+        qk_l2_clip_threshold=22.627416997969522,
+        rel_l2_clip_threshold=8.0,
+        log_scaling_alpha=0.1,
+        log_scaling_n_floor=8192.0,
+        residual_block=6,
+        sconv_kernel_size=4,
+        rms_norm_eps=1e-6,
+        vocab_size=200192,
+        valid_vocabulary=200058,
+        eos_token_id=200006,
+        context_length=262144,
+        loop=LoopConfig(core_start=6, core_end=18, num_passes=3, gate_rank=64),
+        expert_rotation="fwht_128",
+        draft=None,
+    )
+    layout = continuation_layout(cfg, prefill_chunk=128, dspark=False)
+    pages = {name: torch.zeros((2, *shape), dtype=torch.uint8) for name, shape in page_specs(cfg, dspark=False)}
+    pool = SimpleNamespace(layout=layout, pages=pages, config=cfg, ring_len=cfg.ring_len(128))
+    pool.codec_layout = lambda regions, buffers, _p=pool: ContinuationPool.codec_layout(_p, regions, buffers)
+
+    prepared = inkling2_contract.prepare({}, {}, pool, vocabulary=cfg.valid_vocabulary, vision=False)
+    assert prepared["vision"]["feature_slots"] == 0
+    assert prepared["vision"]["max_images"] == 0
+    assert IMAGE_TOKEN_ID in prepared["frontend"]["rejected_tokens"]
+
+    prepared_vis = inkling2_contract.prepare({}, {}, pool, vocabulary=cfg.valid_vocabulary, vision=True)
+    assert prepared_vis["vision"]["feature_slots"] == 1
+    assert prepared_vis["vision"]["max_images"] > 0
+    assert IMAGE_TOKEN_ID not in prepared_vis["frontend"].get("rejected_tokens", [])

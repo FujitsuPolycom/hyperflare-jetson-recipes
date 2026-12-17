@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +23,14 @@ from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIEL
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
-from ignition.parameters import RecipeParameters
+from ignition.errors import UsageError
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    RecipeParameters,
+    explicit_flags_from_args,
+    param,
+)
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_stream, capture_forwards
 from ignition.preparation.disposable import storage_ranges
@@ -71,6 +78,34 @@ from .weights import Inkling2MiniWeights
 class Inkling2MiniParameters(RecipeParameters):
     """Preparation parameters for Inkling-2-Mini on Jetson SM87."""
 
+    enable_vision: bool = param(
+        True,
+        negated_flag="--no-vision",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="enabled",
+        help=(
+            "omit the Q4_0 vision encoder and reject images; frees ~185 MB ViT weights + "
+            "~50 MiB vision4096 scratch (~110 KV pages -> ~52k-54k KV tokens on 8 GB Jetson)"
+        ),
+    )
+
+    def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Inkling2MiniParameters:
+        explicit = explicit_flags_from_args(args)
+        resolved = super().resolve(args, configuration, alias, context)
+        assert isinstance(resolved, Inkling2MiniParameters)
+        if not resolved.enable_vision and resolved.vision is not None:
+            if "--image-concurrency" in explicit:
+                raise UsageError("--no-vision disables the vision encoder; --image-concurrency cannot accompany it")
+            if not resolved.vision.language_model_only:
+                resolved = replace(
+                    resolved,
+                    vision=replace(resolved.vision, language_model_only=True, image_concurrency=None),
+                )
+        elif resolved.vision is not None and resolved.vision.language_model_only and resolved.enable_vision:
+            resolved = replace(resolved, enable_vision=False)
+        return resolved
+
 
 def _default_parameters() -> Inkling2MiniParameters:
     from .recipe import RECIPE
@@ -94,7 +129,8 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def vision_enabled(self) -> bool:
         return (
-            self.parameters.vision is not None
+            self.parameters.enable_vision
+            and self.parameters.vision is not None
             and not self.parameters.vision.language_model_only
             and self.image_concurrency > 0
         )
@@ -211,8 +247,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             vision_state.arena = new_arena
             del old_arena
             torch.cuda.empty_cache()
-            if core_storage is not None:
-                core_storage.seal_low_window()
+        if core_storage is not None:
+            core_storage.seal_low_window()
 
         max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
         max_dequant_elems = 1024 * 1024
@@ -503,6 +539,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         headroom_bytes=config.headroom_bytes,
         tuning=tuning,
         compiled_decoder=False,
+        vision_enabled=vision_enabled,
         **({} if vision_state is None else {"vision_feature_bytes": vision_state.arena.nbytes}),
     )
 

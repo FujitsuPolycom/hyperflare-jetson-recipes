@@ -9,10 +9,42 @@ from dataclasses import dataclass
 import torch
 
 from ignition.components.state import StateLayout, StateStorage
+from ignition.preparation import contract as c
+from ignition.preparation import runtime_core_pb2 as p
 
 from hyperflare_jetson_recipes.components.fa2_sm87 import k4v8_layer_bytes
 
 from .config import DEFAULT_PREFILL_CHUNK, Inkling2MiniConfig, PAGE_TOKENS
+
+
+def _k4v8_codec_fields(
+    buffer: str,
+    base_offset: int,
+    n_layers: int,
+    seq_tokens: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> list[dict[str, int | str]]:
+    """Emit per-plane CodecFields (K4=BYTES, KSF=BYTES, FP8-V=FP8_PAGE_512) for packed K4V8 layers."""
+    k_plane = seq_tokens * num_kv_heads * (head_dim // 2)
+    ksf_plane = seq_tokens * num_kv_heads * (head_dim // 16)
+    v_plane = seq_tokens * num_kv_heads * head_dim
+    layer_bytes = k_plane + ksf_plane + v_plane
+    fp8 = c.CodecEncoding.FP8_PAGE_512
+    v_enc = (
+        fp8
+        if (v_plane % fp8.block_bytes) == 0
+        and ((base_offset + k_plane + ksf_plane) % fp8.offset_alignment) == 0
+        and (layer_bytes % fp8.offset_alignment) == 0
+        else c.CodecEncoding.BYTES
+    )
+    fields: list[dict[str, int | str]] = []
+    for i in range(n_layers):
+        off = base_offset + i * layer_bytes
+        fields.append(dict(buffer=buffer, offset=off, length=k_plane, encoding=int(c.CodecEncoding.BYTES)))
+        fields.append(dict(buffer=buffer, offset=off + k_plane, length=ksf_plane, encoding=int(c.CodecEncoding.BYTES)))
+        fields.append(dict(buffer=buffer, offset=off + k_plane + ksf_plane, length=v_plane, encoding=int(v_enc)))
+    return fields
 
 
 def page_specs(config: Inkling2MiniConfig, *, dspark: bool = False):
@@ -168,6 +200,47 @@ class ContinuationPool(StateStorage):
     def out_sconv_histories(self, visit: int) -> tuple[torch.Tensor, torch.Tensor]:
         buf = self.region("out_sconv")
         return buf[:, visit, 0], buf[:, visit, 1]
+
+    def codec_layout(self, regions, buffers) -> dict:
+        """Declare lossless ZKV1/GKV1 CodecLayout separating K4, KSF, FP8-V, and BF16 sconv planes."""
+        cfg = self.config
+        fields: list[dict[str, int | str]] = []
+        for r in sorted(self.layout.regions, key=lambda item: item.offset):
+            if r.name == "local_kv":
+                fields.extend(_k4v8_codec_fields(
+                    "state_pool", int(r.offset), cfg.num_local_visits, self.ring_len, cfg.num_kv_heads, cfg.head_dim,
+                ))
+            elif r.name == "global_kv":
+                fields.extend(_k4v8_codec_fields(
+                    "state_pool", int(r.offset), cfg.num_global_visits, PAGE_TOKENS, cfg.num_kv_heads, cfg.head_dim,
+                ))
+            elif r.name == "draft_kv" and cfg.draft is not None:
+                dc = cfg.draft
+                fields.extend(_k4v8_codec_fields(
+                    "state_pool", int(r.offset), dc.num_layers, PAGE_TOKENS, dc.num_kv_heads, dc.head_dim,
+                ))
+            else:
+                enc = c.default_field_encoding(r.name, r.dtype, r.shape)
+                fields.append(dict(buffer="state_pool", offset=int(r.offset), length=int(r.nbytes), encoding=int(enc)))
+
+        for region in regions:
+            if region.get("kind") == p.CONTINUATION_STATE:
+                continue
+            name = region["storage"]["buffer"]
+            if name == "cache.global_kv":
+                fields.extend(_k4v8_codec_fields(
+                    name, 0, cfg.num_global_visits, PAGE_TOKENS, cfg.num_kv_heads, cfg.head_dim,
+                ))
+            elif name == "cache.draft_kv" and cfg.draft is not None:
+                dc = cfg.draft
+                fields.extend(_k4v8_codec_fields(
+                    name, 0, dc.num_layers, PAGE_TOKENS, dc.num_kv_heads, dc.head_dim,
+                ))
+            else:
+                tensor = buffers[name]
+                enc = c.default_field_encoding(name, tensor.dtype, tensor.shape[1:])
+                fields.append(dict(buffer=name, offset=0, length=int(tensor[0].numel() * tensor.element_size()), encoding=int(enc)))
+        return dict(revision=1, fields=fields)
 
     def clear_for_preparation(self) -> None:
         self.backing[: int(self.memory_capacity[0].item())].zero_()
