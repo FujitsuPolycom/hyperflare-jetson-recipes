@@ -90,6 +90,26 @@ class Inkling2MiniParameters(RecipeParameters):
         ),
     )
 
+    moe_weight_layout: str | None = param(
+        None,
+        flag="--moe-weight-layout",
+        group="advanced options",
+        metavar="LAYOUT",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help="MoE weight packing layout ('b4b_10' for zero-expansion split layout, or None for legacy B0)",
+    )
+
+    moe_b4_m2_imad: int = param(
+        100,
+        flag="--moe-b4-m2-imad",
+        group="advanced options",
+        metavar="PCT",
+        value_type=int,
+        scope=ParameterScope.DEPLOYMENT,
+        help="M=2 B4b_10 IMAD percentage (100 = tight_reg 32w/SM peak speed, 0 = low-power oc3-free)",
+    )
+
     def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Inkling2MiniParameters:
         explicit = explicit_flags_from_args(args)
         resolved = super().resolve(args, configuration, alias, context)
@@ -104,6 +124,14 @@ class Inkling2MiniParameters(RecipeParameters):
                 )
         elif resolved.vision is not None and resolved.vision.language_model_only and resolved.enable_vision:
             resolved = replace(resolved, enable_vision=False)
+        if resolved.moe_weight_layout not in (None, "b0", "b4b_10"):
+            raise UsageError(
+                f"unsupported --moe-weight-layout {resolved.moe_weight_layout!r}; expected 'b0' or 'b4b_10'"
+            )
+        if int(resolved.moe_b4_m2_imad) not in (0, 100):
+            raise UsageError(
+                f"unsupported --moe-b4-m2-imad {resolved.moe_b4_m2_imad!r}; expected 0 or 100"
+            )
         return resolved
 
 
@@ -168,11 +196,21 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     warm = _warmup_stream(device)
     _seed_warmup_workspaces(warm, device)
 
+    moe_layout = config.parameters.moe_weight_layout
+    moe_b4_m2_imad = int(config.parameters.moe_b4_m2_imad)
+
     with phase(progress, "Load Inkling-2-Mini PTQ1_0+FWHT128 & Q4_0 weights"), transient_ctx():
         weights = Inkling2MiniWeights.load(
-            snapshot, device, load_dspark=dspark_enabled, load_vision=vision_enabled,
+            snapshot,
+            device,
+            load_dspark=dspark_enabled,
+            load_vision=vision_enabled,
+            moe_layout=moe_layout,
+            moe_b4_m2_imad=moe_b4_m2_imad,
         )
         torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    release_unused()
     cfg: Inkling2MiniConfig = weights.config
     if dspark_enabled and weights.dspark is None:
         raise ValueError("DSpark requested, but no mtp.safetensors was loaded")
@@ -285,6 +323,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         "vision_features": FEATURES if vision_enabled else 0,
         "contract": "inkling2_mini.sm87.v6_q4_vision" if vision_enabled else "inkling2_mini.sm87.text.v5_k4v8_tc_opt",
     }
+    if weights.layers and weights.layers[0].w13_q26 is not None:
+        identity_payload["moe_weight_layout"] = "b4b_10"
+        identity_payload["moe_b4_m2_imad"] = int(weights.moe_b4_m2_imad)
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
     session = RecordedPreparationSession(
