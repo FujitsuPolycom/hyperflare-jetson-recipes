@@ -47,6 +47,22 @@ class Q8CandidateSelector:
         unary, ids = logits.topk(self.top_k, dim=-1, sorted=False)
         return unary.float(), ids.long()
 
+    def prepare_successor_embeddings(
+        self,
+        ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Precompute successor embeddings [B, W-1, top_k, rank] and validity mask in 1 batched launch."""
+        batch, num_pos, _ = ids.shape
+        valid = (ids >= 0) & (ids < self.vocab_size)
+        succ_emb = self._embed(
+            self.successor_qs,
+            self.successor_scales,
+            ids.clamp(0, self.vocab_size - 1).reshape(-1),
+            vocab_size=self.vocab_size,
+            hidden_size=self.rank,
+        ).view(batch, num_pos, self.top_k, self.rank)
+        return succ_emb, valid
+
     def score_shortlist(
         self,
         predecessor: torch.Tensor,
@@ -54,6 +70,8 @@ class Q8CandidateSelector:
         selector_features: torch.Tensor,
         unary: torch.Tensor,
         ids: torch.Tensor,
+        *,
+        precomputed_succ: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Compute predecessor-conditioned FP32 shortlist scores [B, top_k] for one draft position."""
         batch = predecessor.shape[0]
@@ -65,14 +83,19 @@ class Q8CandidateSelector:
             hidden_size=self.rank,
         )
         coded = pred_emb * selector_features[:, position]
-        row_ids = ids[:, position]
-        valid = (row_ids >= 0) & (row_ids < self.vocab_size)
-        succ_emb = self._embed(
-            self.successor_qs,
-            self.successor_scales,
-            row_ids.clamp(0, self.vocab_size - 1).reshape(-1),
-            vocab_size=self.vocab_size,
-            hidden_size=self.rank,
-        ).view(batch, self.top_k, self.rank)
+        if precomputed_succ is not None:
+            succ_all, valid_all = precomputed_succ
+            succ_emb = succ_all[:, position]
+            valid = valid_all[:, position]
+        else:
+            row_ids = ids[:, position]
+            valid = (row_ids >= 0) & (row_ids < self.vocab_size)
+            succ_emb = self._embed(
+                self.successor_qs,
+                self.successor_scales,
+                row_ids.clamp(0, self.vocab_size - 1).reshape(-1),
+                vocab_size=self.vocab_size,
+                hidden_size=self.rank,
+            ).view(batch, self.top_k, self.rank)
         correction = torch.bmm(succ_emb, coded.unsqueeze(-1)).squeeze(-1)
         return torch.where(valid, unary[:, position] + correction.float(), -torch.inf)

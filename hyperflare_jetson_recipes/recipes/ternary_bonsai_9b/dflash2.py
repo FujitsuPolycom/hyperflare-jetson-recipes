@@ -41,11 +41,16 @@ from hyperflare_jetson_recipes.components.runtime_helpers import (
     rotary_offset_region,
     rotary_positions,
 )
+from hyperflare_jetson_recipes.components.dflash_verify import (
+    DFLASH_VERIFY_WORK_BYTES_PER_COL,
+    op_sm87_dflash_verify_es,
+)
 from hyperflare_jetson_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
     PreparedSpeculativeCommit,
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
+    SpeculativeAcceptance,
     SpeculativeRngState,
 )
 
@@ -705,9 +710,11 @@ class PreparedDFlash2Round:
             }
             prop_scratch["support_ids"] = torch.empty((b, DRAFT_CANDIDATES), dtype=torch.int64, device=device)
             prop_scratch["support_probabilities"] = torch.empty((b, DRAFT_CANDIDATES), dtype=torch.float32, device=device)
+            precomputed_succ = self.draft.selector.prepare_successor_embeddings(shortlist_ids)
             for i, proposal in enumerate(self.proposals):
                 shortlist_scores = self.draft.selector.score_shortlist(
                     markov_token, i, selector_features, unary, shortlist_ids,
+                    precomputed_succ=precomputed_succ,
                 )
                 proposal.run(
                     prop_scratch,
@@ -724,7 +731,7 @@ class PreparedDFlash2Round:
                 draft_support_probs[:, i].copy_(prop_scratch["support_probabilities"])
                 valid_draft[:, i].copy_(prop_scratch["valid"][:, 0] & active & (i < limits - 1))
                 markov_token = sampled.clone()
-            del prop_scratch, unary, shortlist_ids, selector_features
+            del prop_scratch, unary, shortlist_ids, selector_features, precomputed_succ
 
             match = active[None, :] & (slots[None, :] == slot_ids[:, None])
             matched = match.any(1)
@@ -758,28 +765,72 @@ class PreparedDFlash2Round:
         sample_hidden, logits, auxiliary = self.target_decoder(
             target_meta, spec_records=spec_records, return_auxiliary=True,
         )
-        target_scratch = self._role_scratch("target", device)
         logits_bw = logits.view(b, w, cfg.vocabulary)
-        self.target_dist.run(target_scratch, logits_bw, candidates=drafts)
-        target_probs = target_scratch.pop("probabilities")
-        target_valid = target_scratch.pop("valid")
-        del target_scratch
+        if device.type == "cuda" and self.target_dist.grammar_masks is None and self.verify.broadcast is None:
+            verify_work = torch.empty(
+                (b * w * DFLASH_VERIFY_WORK_BYTES_PER_COL,), dtype=torch.uint8, device=device,
+            )
+            acceptance = SpeculativeAcceptance(
+                token_ids=torch.empty((b, w), dtype=torch.int64, device=device),
+                proposed_count=torch.empty((b,), dtype=torch.int32, device=device),
+                accepted_drafts=torch.empty((b,), dtype=torch.int32, device=device),
+                offered_drafts=torch.empty((b,), dtype=torch.int32, device=device),
+                valid=torch.empty((b,), dtype=torch.bool, device=device),
+                rng_increment=torch.empty((b,), dtype=torch.int64, device=device),
+                survival=torch.empty((b, w - 1), dtype=torch.float32, device=device),
+            )
+            op_sm87_dflash_verify_es(
+                logits_bw,
+                draft_support_ids,
+                draft_support_probs,
+                drafts,
+                valid_draft,
+                req.histogram,
+                req.parameters,
+                req.top_k,
+                req.grammar_mask,
+                req.grammar_enabled,
+                req.generation,
+                req.status,
+                req.seed.view(torch.int64),
+                self.rng.generation,
+                self.rng.target_offset,
+                inp.row_slot_ids[:b],
+                inp.row_generations[:b],
+                inp.live_rows,
+                limits,
+                verify_work,
+                acceptance.token_ids,
+                acceptance.proposed_count,
+                acceptance.accepted_drafts,
+                acceptance.offered_drafts,
+                acceptance.valid,
+                acceptance.rng_increment,
+                acceptance.survival,
+            )
+            del verify_work, draft_support_ids, draft_support_probs
+        else:
+            target_scratch = self._role_scratch("target", device)
+            self.target_dist.run(target_scratch, logits_bw, candidates=drafts)
+            target_probs = target_scratch.pop("probabilities")
+            target_valid = target_scratch.pop("valid")
+            del target_scratch
 
-        probabilities = torch.zeros((b, w - 1, cfg.vocabulary), dtype=torch.float32, device=device)
-        if w > 1:
-            probabilities.scatter_(2, draft_support_ids, draft_support_probs)
-        del draft_support_ids, draft_support_probs
+            probabilities = torch.zeros((b, w - 1, cfg.vocabulary), dtype=torch.float32, device=device)
+            if w > 1:
+                probabilities.scatter_(2, draft_support_ids, draft_support_probs)
+            del draft_support_ids, draft_support_probs
 
-        verify_scratch = self._role_scratch("verify", device)
-        acceptance = self.verify.run(
-            verify_scratch,
-            probabilities,
-            target_probs,
-            target_valid,
-            drafts=drafts,
-            draft_valid=valid_draft,
-        )
-        del probabilities, target_probs, target_valid, verify_scratch
+            verify_scratch = self._role_scratch("verify", device)
+            acceptance = self.verify.run(
+                verify_scratch,
+                probabilities,
+                target_probs,
+                target_valid,
+                drafts=drafts,
+                draft_valid=valid_draft,
+            )
+            del probabilities, target_probs, target_valid, verify_scratch
         committed = self.commit(logits_bw, acceptance=acceptance, inputs=candidates)
         del logits_bw, logits
 

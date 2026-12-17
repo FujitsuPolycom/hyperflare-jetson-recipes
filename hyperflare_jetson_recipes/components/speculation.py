@@ -44,7 +44,7 @@ VOCABULARY_SLICES = 128
 _SCORE_BLOCK = 4096
 # Process conditional target distributions 1 column at a time so temporary FP32 scores and
 # FlashInfer softmax buffers stay <= 1 MiB (PyTorch small-pool), avoiding an extra 20 MiB slab.
-_DISTRIBUTION_CHUNK_WIDTH = 1
+_DISTRIBUTION_CHUNK_WIDTH = 8
 
 
 @triton.jit
