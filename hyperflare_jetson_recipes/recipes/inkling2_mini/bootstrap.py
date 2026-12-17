@@ -345,11 +345,32 @@ def _calibrate_tailskip_cutoff(
     transient_ctx = nullcontext() if core_storage is None else core_storage.transient()
     cal_stream = _warmup_stream(device)
 
-    def _run_calibration() -> tuple[float, float]:
-        cal_graph = None
-        cal_pool = torch.cuda.MemPool()
+    def _run_calibration() -> tuple[float, float, float, float]:
+        from hyperflare_jetson_recipes.components.inkling2_sm87 import bf16_linear, op_dspark_recurrent_gate
+        from hyperflare_jetson_recipes.components.pq2_q8_linear import (
+            op_q4_0_folded_head_add_softcap_fp32,
+            q4_0_embedding,
+        )
+        from ignition.components.sampling import RUNNING
+
         prev_active_m = verify_decoder.enable_verify_active_m
         verify_decoder.enable_verify_active_m = True
+
+        # Save row-0 request & input fields mutated only during disposable full-round calibration.
+        req = cand.requests
+        inp = cand.inputs
+        saved_req = (
+            req.status[:1].clone(),
+            req.generation[:1].clone(),
+            req.parameters[:1].clone(),
+            req.top_k[:1].clone(),
+        )
+        saved_inp = (
+            inp.row_slot_ids[:1].clone(),
+            inp.row_generations[:1].clone(),
+            inp.live_rows.clone(),
+            inp.query_lengths[:1].clone(),
+        )
         try:
             # Distinct non-degenerate token IDs + nonzero context position so all K_top=8
             # experts per token route realistically (avoiding collapsed identical-token routing).
@@ -396,62 +417,198 @@ def _calibrate_tailskip_cutoff(
             full_pos = (64 + sample_indices).to(torch.int64)
             floor_toks = torch.where(sample_indices < min_l_cal, full_tokens, 0).to(torch.int64)
 
-            def _set_len(is_full: bool) -> None:
+            def _set_verify_len(is_full: bool) -> None:
                 lengths.copy_(full_lengths if is_full else floor_lengths)
                 query_start_loc.copy_(full_cu if is_full else floor_cu)
                 live_counts.copy_(full_live if is_full else floor_live)
                 positions.copy_(full_pos if is_full else floor_pos)
                 token_ids.copy_(full_tokens if is_full else floor_toks)
 
-            _set_len(True)
-            torch.cuda.synchronize(device)
-            with torch.cuda.stream(cal_stream):
-                verify_decoder(cal_meta, return_verify_extras=False)
-                verify_decoder.last_auxiliary = None
-            cal_stream.synchronize()
-
-            cal_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(cal_graph, pool=cal_pool.id, stream=cal_stream):
-                verify_decoder(cal_meta, return_verify_extras=False)
-            verify_decoder.last_auxiliary = None
-            cal_stream.synchronize()
-
-            for _ in range(5):
-                for is_full in (False, True):
+            def _time_disposable(step_fn, set_len_fn) -> tuple[float, float]:
+                g = None
+                mp = torch.cuda.MemPool()
+                try:
+                    set_len_fn(True)
+                    torch.cuda.synchronize(device)
                     with torch.cuda.stream(cal_stream):
-                        _set_len(is_full)
-                        cal_graph.replay()
+                        step_fn()
+                        verify_decoder.last_auxiliary = None
                     cal_stream.synchronize()
 
-            floor_samples: list[float] = []
-            full_samples: list[float] = []
-            ev_start = torch.cuda.Event(enable_timing=True)
-            ev_end = torch.cuda.Event(enable_timing=True)
-            for pair_idx in range(15):
-                order = (False, True) if (pair_idx & 1) == 0 else (True, False)
-                for is_full in order:
-                    with torch.cuda.stream(cal_stream):
-                        _set_len(is_full)
-                        ev_start.record(cal_stream)
-                        cal_graph.replay()
-                        ev_end.record(cal_stream)
-                    ev_end.synchronize()
-                    ms = float(ev_start.elapsed_time(ev_end))
-                    (full_samples if is_full else floor_samples).append(ms)
-            return float(statistics.median(floor_samples)), float(statistics.median(full_samples))
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=mp.id, stream=cal_stream):
+                        step_fn()
+                    verify_decoder.last_auxiliary = None
+                    cal_stream.synchronize()
+
+                    for _ in range(5):
+                        for is_full in (False, True):
+                            with torch.cuda.stream(cal_stream):
+                                set_len_fn(is_full)
+                                g.replay()
+                            cal_stream.synchronize()
+
+                    floor_samples: list[float] = []
+                    full_samples: list[float] = []
+                    ev_start = torch.cuda.Event(enable_timing=True)
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    for pair_idx in range(15):
+                        order = (False, True) if (pair_idx & 1) == 0 else (True, False)
+                        for is_full in order:
+                            with torch.cuda.stream(cal_stream):
+                                set_len_fn(is_full)
+                                ev_start.record(cal_stream)
+                                g.replay()
+                                ev_end.record(cal_stream)
+                            ev_end.synchronize()
+                            ms = float(ev_start.elapsed_time(ev_end))
+                            (full_samples if is_full else floor_samples).append(ms)
+                    return float(statistics.median(floor_samples)), float(statistics.median(full_samples))
+                finally:
+                    verify_decoder.last_auxiliary = None
+                    torch.cuda.synchronize(device)
+                    if g is not None:
+                        g.reset()
+                        del g
+                    del mp
+                    torch.cuda.empty_cache()
+
+            # 1. Verify-decoder-only baseline slope.
+            t_verify_floor, t_verify_full = _time_disposable(
+                lambda: verify_decoder(cal_meta, return_verify_extras=False),
+                _set_verify_len,
+            )
+
+            # 2. True end-to-end B=1 speculative round slope (draft backbone + online folded_head/proposal + verify + target_dist).
+            assert cand.draft is not None and cand.weights.dspark is not None
+            dc = cand.dc
+            rec = cand.weights.dspark.recurrent
+            V = cfg.valid_vocabulary
+            H = cfg.hidden
+            blk = dc.block_size
+            softcap = float(cfg.final_logit_softcapping)
+
+            req.status[:1].fill_(RUNNING)
+            req.generation[:1].fill_(1)
+            req.parameters[:1].zero_()
+            req.parameters[0, 0] = 1.0  # temperature
+            req.parameters[0, 1] = 1.0  # top_p
+            req.parameters[0, 3] = 1.0  # repetition
+            req.top_k[:1].zero_()
+            inp.row_slot_ids[:1].zero_()
+            inp.row_generations[:1].fill_(1)
+            inp.live_rows.fill_(1)
+            inp.query_lengths[:1].fill_(p_cal)
+
+            draft_inputs = torch.zeros((1, blk), dtype=torch.int64, device=device)
+            draft_inputs[0, 0] = full_tokens[0]
+            draft_meta = Metadata.pack(
+                starts,
+                torch.tensor([blk], dtype=torch.int32, device=device),
+                state_rows,
+                page_table,
+                draft_inputs,
+                inp.live_rows,
+                token_capacity=blk,
+                sample_count=blk,
+                max_query_tokens=blk,
+            )
+            cal_keep_flags = tuple(
+                torch.ones((1,), dtype=torch.int32, device=device) for _ in range(p_cal - 1)
+            )
+            one_i32 = torch.ones((1,), dtype=torch.int32, device=device)
+            zero_i32 = torch.zeros((1,), dtype=torch.int32, device=device)
+            cal_seed = torch.tensor([12345], dtype=torch.int64, device=device)
+            cal_off = torch.zeros((1,), dtype=torch.int64, device=device)
+            cal_sampled = torch.zeros((1,), dtype=torch.int64, device=device)
+            cal_drafts = torch.zeros((1, p_cal - 1), dtype=torch.int64, device=device)
+            cal_probs = torch.empty((1, p_cal - 1, V), dtype=torch.float32, device=device)
+
+            def _set_full_round_len(is_full: bool) -> None:
+                _set_verify_len(is_full)
+                inp.query_lengths[:1].copy_(full_lengths if is_full else floor_lengths)
+                active_drafts = (p_cal - 1) if is_full else (min_l_cal - 1)
+                for idx, kf in enumerate(cal_keep_flags):
+                    kf.copy_(one_i32 if idx < active_drafts else zero_i32)
+
+            def _full_round_cal_step() -> None:
+                base_logits, pos_hidden, rnn_ctx = cand.draft(draft_meta)
+                rnn_state = torch.zeros((1, dc.markov_rank), dtype=torch.bfloat16, device=device)
+                markov_token = full_tokens[:1]
+                prop_scratch = {
+                    name: torch.empty(shape, dtype=dtype, device=device)
+                    for name, (shape, dtype) in cand.proposals[0].layout.items()
+                    if name != "probabilities"
+                }
+                rnn_ctx_rep = rnn_ctx[:, None, :].expand(1, p_cal - 1, H)
+                fixed_all = bf16_linear(
+                    torch.cat((pos_hidden, rnn_ctx_rep), dim=-1).reshape(p_cal - 1, 2 * H),
+                    rec.context_weight,
+                    bias=rec.bias,
+                    fp32_out=True,
+                ).view(1, p_cal - 1, -1)
+                step_logits = torch.empty((1, 1, V), dtype=torch.float32, device=device)
+                for idx, proposal in enumerate(cand.proposals):
+                    kf = cal_keep_flags[idx]
+                    emb = q4_0_embedding(
+                        rec.embedding.qs, rec.embedding.scales, markov_token.to(torch.int32),
+                        vocab_size=V, hidden_size=dc.markov_rank,
+                    )
+                    dyn = bf16_linear(torch.cat((rnn_state, emb), dim=-1), rec.state_weight, fp32_out=True)
+                    ns = torch.empty_like(rnn_state)
+                    lat = torch.empty_like(rnn_state)
+                    op_dspark_recurrent_gate(dyn, fixed_all[:, idx].contiguous(), rnn_state, ns, lat)
+                    rnn_state = ns
+                    if dc.markov_rank == 256:
+                        op_q4_0_folded_head_add_softcap_fp32(
+                            rec.folded_head.qs, rec.folded_head.scales, lat, rec.folded_bias,
+                            base_logits[:, idx].contiguous(), step_logits.view(1, V), softcap,
+                            d_keep=kf,
+                        )
+                    prop_scratch["probabilities"] = cal_probs[:, idx : idx + 1]
+                    proposal.run(
+                        prop_scratch,
+                        step_logits,
+                        candidates=cal_drafts,
+                        seed=cal_seed,
+                        offset=cal_off + 4 * idx,
+                        sampled=cal_sampled,
+                        d_keep=kf,
+                    )
+                    cal_drafts[:, idx].copy_(cal_sampled)
+                    markov_token = cal_sampled.clone()
+                del step_logits, prop_scratch, base_logits, pos_hidden, rnn_ctx, rnn_state, fixed_all, rnn_ctx_rep
+
+                _, logits = verify_decoder(cal_meta, return_verify_extras=False)
+                target_scratch = cand._role_scratch("target", device)
+                cand.target_dist.run(
+                    target_scratch,
+                    logits.view(1, p_cal, V),
+                    candidates=cal_drafts,
+                    token_limits=lengths,
+                    d_active_m=lengths,
+                )
+                del target_scratch, logits
+
+            t_round_floor, t_round_full = _time_disposable(_full_round_cal_step, _set_full_round_len)
+            return t_round_floor, t_round_full, t_verify_floor, t_verify_full
         finally:
+            req.status[:1].copy_(saved_req[0])
+            req.generation[:1].copy_(saved_req[1])
+            req.parameters[:1].copy_(saved_req[2])
+            req.top_k[:1].copy_(saved_req[3])
+            inp.row_slot_ids[:1].copy_(saved_inp[0])
+            inp.row_generations[:1].copy_(saved_inp[1])
+            inp.live_rows.copy_(saved_inp[2])
+            inp.query_lengths[:1].copy_(saved_inp[3])
             verify_decoder.enable_verify_active_m = prev_active_m
             verify_decoder.last_auxiliary = None
             torch.cuda.synchronize(device)
-            if cal_graph is not None:
-                cal_graph.reset()
-                del cal_graph
-            del cal_pool
 
     pool.clear_for_preparation()
     try:
         with torch.no_grad(), transient_ctx:
-            t_floor_ms, t_full_ms = _run_calibration()
+            t_floor_ms, t_full_ms, t_v_floor_ms, t_v_full_ms = _run_calibration()
             gc.collect()
     finally:
         pool.clear_for_preparation()
@@ -463,6 +620,8 @@ def _calibrate_tailskip_cutoff(
         op.set_tailskip(cutoff, config.tailskip_min_l)
     slope = (t_full_ms / t_floor_ms) if (math.isfinite(t_floor_ms) and t_floor_ms > 0.0) else 0.0
     dt = (t_full_ms - t_floor_ms) / float(steps) if (math.isfinite(t_floor_ms) and math.isfinite(t_full_ms)) else 0.0
+    v_slope = (t_v_full_ms / t_v_floor_ms) if (math.isfinite(t_v_floor_ms) and t_v_floor_ms > 0.0) else 0.0
+    v_dt = (t_v_full_ms - t_v_floor_ms) / float(steps) if (math.isfinite(t_v_floor_ms) and math.isfinite(t_v_full_ms)) else 0.0
     status = (
         f"AUTO-ON min_survival={cutoff:.4f} min_l={config.tailskip_min_l}"
         if cutoff is not None
@@ -470,8 +629,9 @@ def _calibrate_tailskip_cutoff(
     )
     _emit(
         f"TailSkip auto-calibration (P={p_cal}, L={min_l_cal}->{p_cal}): "
-        f"t_floor={t_floor_ms:.2f}ms t_full={t_full_ms:.2f}ms slope={slope:.2f}x "
-        f"delta_t={dt:.2f}ms/tok -> {status}"
+        f"full_round {t_floor_ms:.2f}->{t_full_ms:.2f}ms (slope={slope:.2f}x, delta_t={dt:.2f}ms/tok), "
+        f"verify_only {t_v_floor_ms:.2f}->{t_v_full_ms:.2f}ms (slope={v_slope:.2f}x, delta_t={v_dt:.2f}ms/tok) "
+        f"-> {status}"
     )
     return cutoff
 
@@ -764,6 +924,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                     ptq1_ws=ptq1_ws, fi_ws=fi_ws,
                     rng=spec_rng, draft_generation=draft_generation, draft_offset=draft_offset,
                     device=device, session=session,
+                    support_tailskip_early_exit=(config.tailskip != "off"),
                 )
                 add(f"speculative{b}x{w}", op, "speculative", b, w, spec_inputs, enabled=True)
 

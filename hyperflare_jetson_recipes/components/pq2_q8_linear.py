@@ -177,8 +177,9 @@ def op_q4_0_folded_head_add_softcap_fp32(
     qs: torch.Tensor, scales: torch.Tensor,
     latent: torch.Tensor, bias: torch.Tensor, base_logits: torch.Tensor,
     out_fp32: torch.Tensor, softcap: float,
+    d_keep: torch.Tensor | None = None,
 ) -> None:
-    _pq2_q8_ext().q4_0_folded_head_add_softcap_fp32(qs, scales, latent, bias, base_logits, out_fp32, softcap)
+    _pq2_q8_ext().q4_0_folded_head_add_softcap_fp32(qs, scales, latent, bias, base_logits, out_fp32, softcap, d_keep)
 
 
 @torch.library.custom_op("bonsai9b::q4_0_mmvq_swiglu_packed_bf16", mutates_args=("out",))

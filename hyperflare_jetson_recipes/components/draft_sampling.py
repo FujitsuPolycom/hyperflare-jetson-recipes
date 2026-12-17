@@ -66,7 +66,10 @@ def _candidate_positions(ordered, pivot, present, K: tl.constexpr):
 
 @triton.jit
 def _block_candidates(Scores, Probabilities, TopK, Candidates, V: tl.constexpr, BLOCKS: tl.constexpr,
-                      BLOCK: tl.constexpr, K: tl.constexpr):
+                      BLOCK: tl.constexpr, K: tl.constexpr, KeepPtr, HAS_KEEP: tl.constexpr = False):
+    if HAS_KEEP:
+        if tl.load(KeepPtr) == 0:
+            return
     row, block = tl.program_id(0), tl.program_id(1)
     tokens = block * BLOCK + tl.arange(0, BLOCK)
     inside = tokens < V
@@ -104,9 +107,14 @@ def _shortlist_candidates(Scores, Ids, Candidates, id_stride, V: tl.constexpr,
 @triton.jit
 def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, Params, Slots, Seed,
                        Offset, Sampled, V: tl.constexpr, BLOCKS: tl.constexpr, POOL: tl.constexpr, K: tl.constexpr,
-                       SLOTS: tl.constexpr, SupportIds, SupportProbabilities, WRITE_SUPPORT: tl.constexpr,
-                       WRITE_DENSE: tl.constexpr = True):
+                       SLOTS: tl.constexpr, SupportIds, SupportProbabilities, KeepPtr, WRITE_SUPPORT: tl.constexpr,
+                       WRITE_DENSE: tl.constexpr = True, HAS_KEEP: tl.constexpr = False):
     row = tl.program_id(0)
+    if HAS_KEEP:
+        if tl.load(KeepPtr) == 0:
+            tl.store(Valid + row, False)
+            tl.store(Sampled + row, tl.full((), 0, tl.int64))
+            return
     index = tl.arange(0, POOL)
     pool = tl.load(Candidates + row * BLOCKS * K + index, index < BLOCKS * K, other=-9223372036854775808)
     top_k = tl.minimum(tl.maximum(tl.load(TopK + row), 1), K)
@@ -245,8 +253,11 @@ def _draft_score_values(Logits, Bias, Histogram, Candidates, Slots, Params, Gram
 
 @triton.jit
 def _draft_scores(Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled, Scores, BlockMax,
-                  hist_stride, mask_stride, candidate_stride, CAPACITY: tl.constexpr, V: tl.constexpr,
-                  PREFIX: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr):
+                  hist_stride, mask_stride, candidate_stride, KeepPtr, CAPACITY: tl.constexpr, V: tl.constexpr,
+                  PREFIX: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr, HAS_KEEP: tl.constexpr = False):
+    if HAS_KEEP:
+        if tl.load(KeepPtr) == 0:
+            return
     token, inside, score = _draft_score_values(Logits, Logits, Histogram, Candidates, Slots, Params,
         GrammarMask, GrammarEnabled, hist_stride, mask_stride, candidate_stride, V, V,
         False, CAPACITY, V, PREFIX, BLOCK)
@@ -260,9 +271,13 @@ def _draft_scores(Logits, Histogram, Candidates, Slots, Params, GrammarMask, Gra
 @triton.jit
 def _draft_score_candidates(Logits, Bias, Histogram, PrefixIds, Slots, Params, GrammarMask, GrammarEnabled,
                             TopK, Probabilities, LocalCandidates, BlockMax, hist_stride, mask_stride,
-                            candidate_stride, logit_stride, bias_stride, ADD_BIAS: tl.constexpr,
+                            candidate_stride, logit_stride, bias_stride, KeepPtr, ADD_BIAS: tl.constexpr,
                             CAPACITY: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr,
-                            BLOCK: tl.constexpr, BLOCKS: tl.constexpr, K: tl.constexpr):
+                            BLOCK: tl.constexpr, BLOCKS: tl.constexpr, K: tl.constexpr,
+                            HAS_KEEP: tl.constexpr = False):
+    if HAS_KEEP:
+        if tl.load(KeepPtr) == 0:
+            return
     tokens, inside, scores = _draft_score_values(Logits, Bias, Histogram, PrefixIds, Slots, Params,
         GrammarMask, GrammarEnabled, hist_stride, mask_stride, candidate_stride, logit_stride,
         bias_stride, ADD_BIAS, CAPACITY, V, PREFIX, BLOCK)
@@ -294,11 +309,16 @@ def _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY: tl.c
 
 @triton.jit
 def _draft_scores_finish(BlockMax, Candidates, Slots, Generations, LiveRows, Generation, Status, TopK,
-                         Params, Maximum, Valid, PackedTopK, PackedTopP, candidate_stride,
+                         Params, Maximum, Valid, PackedTopK, PackedTopP, candidate_stride, KeepPtr,
                          CAPACITY: tl.constexpr, BATCH: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr,
-                         BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING: tl.constexpr):
+                         BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING: tl.constexpr,
+                         HAS_KEEP: tl.constexpr = False):
     # The row maximum, then the row's liveness (as speculation's _live), validity and filters.
     row = tl.program_id(0)
+    if HAS_KEEP:
+        if tl.load(KeepPtr) == 0:
+            tl.store(Valid + row, False)
+            return
     block = tl.arange(0, BLOCK_COUNT)
     present = block < BLOCKS
     maxima = tl.load(BlockMax + row * BLOCKS + block, mask=present, other=-float("inf"))
@@ -400,7 +420,7 @@ class PreparedDraftProposal:
     """Captured candidate selection over explicit request-policy inputs for one draft position."""
 
     def __init__(self, scores, probabilities, valid, top_k, top_p, params, slots, seed, offset, sampled,
-                 *, capacity, candidates=None, selected=None):
+                 *, capacity, candidates=None, selected=None, keep_flag=None):
         rows, vocab = scores.shape[0], scores.shape[-1]
         self.blocks = triton.cdiv(vocab, BLOCK)
         self.candidates = (torch.empty((rows, self.blocks, DRAFT_CANDIDATES), dtype=torch.int64, device=scores.device)
@@ -412,8 +432,16 @@ class PreparedDraftProposal:
             if (tensor.shape != shape or tensor.dtype != torch.int64
                     or tensor.device != scores.device or not tensor.is_contiguous()):
                 raise ValueError("draft proposal scratch requires contiguous Int64 tensors on the score device")
+        if keep_flag is not None and (
+            keep_flag.shape != (1,) or keep_flag.dtype != torch.int32
+            or keep_flag.device != scores.device or not keep_flag.is_contiguous()
+        ):
+            raise ValueError("draft proposal keep_flag requires contiguous Int32 (1,) tensor on the score device")
+        self._has_keep = keep_flag is not None
+        self._keep_arg = slots if keep_flag is None else keep_flag
         pool = triton.next_power_of_2(self.blocks * DRAFT_CANDIDATES)
-        self._block_args = (scores, probabilities, top_k, self.candidates, vocab, self.blocks, BLOCK, DRAFT_CANDIDATES)
+        self._block_args = (scores, probabilities, top_k, self.candidates, vocab, self.blocks, BLOCK, DRAFT_CANDIDATES,
+                            self._keep_arg)
         self._select_args = (self.selected, probabilities, valid, top_k, top_p, params, slots,
                              seed, offset, sampled, vocab)
         self._candidate_source = self.candidates
@@ -457,8 +485,10 @@ class PreparedDraftProposal:
 
         support = (self.selected, self._block_args[1]) if self._support is None else self._support
         return prepare_triton(_select_and_sample,
-                              (self._candidate_source, *self._select_args, *self._candidate_geometry, *support), self._grids[1],
-                              WRITE_SUPPORT=self._support is not None, WRITE_DENSE=self._write_dense, num_warps=4)
+                              (self._candidate_source, *self._select_args, *self._candidate_geometry, *support,
+                               self._keep_arg), self._grids[1],
+                              WRITE_SUPPORT=self._support is not None, WRITE_DENSE=self._write_dense,
+                              HAS_KEEP=self._has_keep, num_warps=4)
 
     def prepare(self, *, candidates_prepared=False):
         from ignition.preparation.triton import prepare_triton
@@ -469,7 +499,8 @@ class PreparedDraftProposal:
             )) + (self._prepare_select(),)
         else:
             self._kernels = (() if candidates_prepared else (
-                prepare_triton(_block_candidates, self._block_args, self._grids[0], num_warps=8),
+                prepare_triton(_block_candidates, self._block_args, self._grids[0],
+                               HAS_KEEP=self._has_keep, num_warps=8),
             )) + (self._prepare_select(),)
         self()
 
@@ -501,19 +532,26 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             "shortlist_candidates": ((batch, 4, DRAFT_CANDIDATES), torch.int64)}
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids, *,
-                 seed, offset, sampled, prefix_offset=0, workspace=None):
+                 seed, offset, sampled, prefix_offset=0, workspace=None, keep_flag=None):
         super().__init__(logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                          prefix_offset=prefix_offset, workspace=workspace)
         del self.vocab_ids
         if logits.shape[1] != 1:
             raise ValueError("draft proposals cover one position")
+        if keep_flag is not None and (
+            keep_flag.shape != (1,) or keep_flag.dtype != torch.int32
+            or keep_flag.device != logits.device or not keep_flag.is_contiguous()
+        ):
+            raise ValueError("draft distribution keep_flag requires contiguous Int32 (1,) tensor on logit device")
+        self._has_keep = keep_flag is not None
+        self._keep_flag = keep_flag
         # Fused scoring: per-block maxima of each row before the row reduction.
         self._score_kernels = None
         # Contiguous [B,1,...] storage is addressed by row; kernels receive the base tensors.
         self.proposal = PreparedDraftProposal(
             self.scores, self.probabilities, self.valid, self.packed_top_k, self.packed_top_p,
             requests.parameters, slots, seed, offset, sampled, capacity=requests.capacity,
-            candidates=self.proposal_candidates, selected=self.proposal_selected)
+            candidates=self.proposal_candidates, selected=self.proposal_selected, keep_flag=keep_flag)
         self.sampled = sampled
         self.broadcast = None
         self.source_logits, self.source_bias = None, None
@@ -623,18 +661,19 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             if self.broadcast is not None:
                 self._prepare_support_restore()
             return
+        keep_arg = self.slots if self._keep_flag is None else self._keep_flag
         self._score_kernels = (
             prepare_triton(_draft_scores, (self.logits, state.histogram, self.candidates, self.slots,
                 state.parameters, state.grammar_mask, state.grammar_enabled, self.scores, self.block_max,
-                state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0)),
+                state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0), keep_arg),
                 (batch, blocks, 1), CAPACITY=state.capacity, V=vocab, PREFIX=self.prefix_offset, BLOCK=_SCORE_BLOCK,
-                BLOCKS=blocks, num_warps=8, enable_fp_fusion=False),
+                BLOCKS=blocks, HAS_KEEP=self._has_keep, num_warps=8, enable_fp_fusion=False),
             prepare_triton(_draft_scores_finish, (self.block_max, self.candidates, self.slots,
                 self.generations, self.live_rows, state.generation, state.status, state.top_k, state.parameters,
                 self.maximum, self.valid, self.packed_top_k,
-                self.packed_top_p, self.candidates.stride(0)), (batch, 1, 1), CAPACITY=state.capacity, BATCH=batch,
+                self.packed_top_p, self.candidates.stride(0), keep_arg), (batch, 1, 1), CAPACITY=state.capacity, BATCH=batch,
                 V=vocab, PREFIX=self.prefix_offset, BLOCKS=blocks, BLOCK_COUNT=triton.next_power_of_2(blocks),
-                RUNNING=RUNNING, num_warps=1))
+                RUNNING=RUNNING, HAS_KEEP=self._has_keep, num_warps=1))
         if self.source_logits is not None:
             bias = self.source_logits if self.source_bias is None else self.source_bias
             self._candidate_kernels = (
@@ -642,10 +681,10 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                     self.candidates, self.slots, state.parameters, state.grammar_mask, state.grammar_enabled,
                     state.top_k, self.probabilities, self.proposal_candidates, self.block_max,
                     state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0),
-                    self.source_logits.stride(0), bias.stride(0)), (batch, blocks, 1),
+                    self.source_logits.stride(0), bias.stride(0), keep_arg), (batch, blocks, 1),
                     ADD_BIAS=self.source_bias is not None, CAPACITY=state.capacity, V=vocab,
                     PREFIX=self.prefix_offset, BLOCK=BLOCK, BLOCKS=blocks, K=DRAFT_CANDIDATES,
-                    num_warps=8, enable_fp_fusion=False), self._score_kernels[1])
+                    HAS_KEEP=self._has_keep, num_warps=8, enable_fp_fusion=False), self._score_kernels[1])
         self._prepared = True
         self.prepare_scores()
         if self._candidate_kernels is not None:
@@ -749,6 +788,17 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         runtime_slots(self.proposal._kernels[-1], select_slots)
         if has_support:
             runtime_slots(self.proposal._kernels[-1], {16: "support_ids", 17: "support_probabilities"})
+        if self._has_keep:
+            if self._score_kernels:
+                runtime_slots(self._score_kernels[0], {12: "d_keep"})
+                runtime_slots(self._score_kernels[1], {14: "d_keep"})
+            if self._candidate_kernels is not None:
+                runtime_slots(self._candidate_kernels[0], {17: "d_keep"})
+            if not self._runtime_shortlist and self._candidate_kernels is None and len(self.proposal._kernels) >= 2:
+                runtime_slots(self.proposal._kernels[0], {8: "d_keep"})
+            runtime_slots(self.proposal._kernels[-1], {18: "d_keep"})
+            self._keep_flag = None
+            self.proposal._keep_arg = None
         if self._restore_support is not None:
             runtime_slots(self._restore_support, {1: "support_ids", 2: "support_probabilities"})
         if self._shortlist_score_kernel is not None:
@@ -769,21 +819,32 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
 
     def run(self, scratch, logits=None, *, source_logits=None, source_bias=None, shortlist_scores=None,
             shortlist_ids=None, candidates=None, seed=None, offset=None, sampled=None,
-            slots=None, generations=None, live_rows=None):
+            slots=None, generations=None, live_rows=None, d_keep=None):
         from ignition.preparation.triton import launch_triton
 
         if not self._prepared:
             raise RuntimeError("draft proposal requires prepare() before capture")
+        if d_keep is not None and not self._has_keep:
+            raise ValueError("d_keep requires preparing PreparedDraftDistribution with keep_flag")
 
         functional = getattr(self, "_functional", False)
         source_bias = self.source_bias if source_bias is None else source_bias
         slots = self.slots if slots is None else slots
         generations = self.generations if generations is None else generations
         live_rows = self.live_rows if live_rows is None else live_rows
+        if self._has_keep:
+            if d_keep is None:
+                ref_dev = (logits if logits is not None else shortlist_scores).device
+                keep_val = torch.ones((1,), dtype=torch.int32, device=ref_dev)
+            else:
+                keep_val = d_keep
+        else:
+            keep_val = None
         runtime = dict(logits=logits, source_logits=source_logits, source_bias=source_bias,
                        shortlist_scores=shortlist_scores, shortlist_ids=shortlist_ids,
                        candidates=candidates, seed=seed, offset=offset, sampled=sampled,
-                       slots=slots, generations=generations, live_rows=live_rows)
+                       slots=slots, generations=generations, live_rows=live_rows,
+                       d_keep=keep_val)
         if functional and self._has_support:
             scratch = dict(scratch)
             ref = shortlist_scores if logits is None else logits
