@@ -233,10 +233,10 @@ class PreparedBonsai9BDecoder:
                 ab = torch.empty((self.tokens, 2 * v_heads), dtype=torch.bfloat16, device=self.device)
                 if use_rrms_fused:
                     op_small_q8_g128_gemv_norm(
-                        hidden, rrms, lw.attn_norm, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab
+                        hidden, rrms, lw.attn_norm, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab, d_active_m
                     )
                 else:
-                    op_small_q8_g128_gemv(normed, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab)
+                    op_small_q8_g128_gemv(normed, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab, d_active_m)
                 alpha = ab[:, :v_heads]
                 beta = ab[:, v_heads:]
                 conv_state, ssm_state = self.pool.recurrent(ops["gdn_layer_idx"])
@@ -261,6 +261,7 @@ class PreparedBonsai9BDecoder:
                     spec_records=spec_records,
                     layer_index=lw.index,
                     return_raw_gdn_out=use_fused_gdn_q8,
+                    d_active_m=d_active_m,
                 )
                 if use_fused_gdn_q8:
                     gdn_q8 = torch.empty(

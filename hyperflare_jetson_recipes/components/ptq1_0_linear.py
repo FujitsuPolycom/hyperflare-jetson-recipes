@@ -13,8 +13,36 @@ from torch.utils.cpp_extension import load as load_cpp_extension
 from ignition.preparation.persistent import persistent_empty
 
 
+
+def _try_load_prebuilt_ext(name: str):
+    import importlib.machinery
+    import importlib.util
+    import os
+    import sys
+
+    ext_dir = os.environ.get("HYPERFLARE_PREBUILT_EXT_DIR", "").strip()
+    if not ext_dir:
+        return None
+    d = Path(ext_dir)
+    if not d.is_dir():
+        return None
+    for suffix in importlib.machinery.EXTENSION_SUFFIXES + [".so", ".py"]:
+        cand = d / f"{name}{suffix}"
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location(name, str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
 @lru_cache(maxsize=1)
 def _ptq1_ext():
+    prebuilt = _try_load_prebuilt_ext("hyperflare_ptq1_0_cuda")
+    if prebuilt is not None:
+        return prebuilt
     src = Path(__file__).resolve().parents[1] / "csrc" / "ptq1_0_ops.cu"
     return load_cpp_extension(
         name="hyperflare_ptq1_0_cuda",
@@ -252,19 +280,35 @@ def op_small_bf16_gemv_norm(
     _ptq1_ext().small_bf16_gemv_norm(hidden, rrms, norm_w, w, out)
 
 
+@torch.library.custom_op("bonsai::gdn_wy_prefill_cuda", mutates_args=("ssm_state", "gdn_out"))
+def op_gdn_wy_prefill_cuda(
+    conv_out: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor,
+    dt_bias: torch.Tensor, ssm_a: torch.Tensor, ssm_state: torch.Tensor,
+    gdn_out: torch.Tensor, cu_seqlens_q: torch.Tensor, state_indices: torch.Tensor,
+    num_k_heads: int, num_v_heads: int, q_scale: float, eps: float,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _ptq1_ext().gdn_wy_prefill_cuda(
+        conv_out, alpha, beta, dt_bias, ssm_a, ssm_state,
+        gdn_out, cu_seqlens_q, state_indices, num_k_heads, num_v_heads, q_scale, eps, d_active_m,
+    )
+
+
 @torch.library.custom_op("bonsai::small_q8_g128_gemv", mutates_args=("out",))
 def op_small_q8_g128_gemv(
-    x: torch.Tensor, w_qs: torch.Tensor, w_scales: torch.Tensor, out: torch.Tensor
+    x: torch.Tensor, w_qs: torch.Tensor, w_scales: torch.Tensor, out: torch.Tensor,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _ptq1_ext().small_q8_g128_gemv(x, w_qs, w_scales, out)
+    _ptq1_ext().small_q8_g128_gemv(x, w_qs, w_scales, out, d_active_m)
 
 
 @torch.library.custom_op("bonsai::small_q8_g128_gemv_norm", mutates_args=("out",))
 def op_small_q8_g128_gemv_norm(
     hidden: torch.Tensor, rrms: torch.Tensor, norm_w: torch.Tensor,
     w_qs: torch.Tensor, w_scales: torch.Tensor, out: torch.Tensor,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _ptq1_ext().small_q8_g128_gemv_norm(hidden, rrms, norm_w, w_qs, w_scales, out)
+    _ptq1_ext().small_q8_g128_gemv_norm(hidden, rrms, norm_w, w_qs, w_scales, out, d_active_m)
 
 
 @torch.library.custom_op("bonsai::fused_qk_norm_rope_kv_write_bf16", mutates_args=("q_out", "gate_out", "k_cache", "v_cache"))
