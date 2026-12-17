@@ -429,6 +429,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         sorted(
             capture_targets,
             key=lambda n: (
+                signatures[n].kind == "vision",
                 peak_bytes.get(n, 0),
                 signatures[n].batch_capacity * signatures[n].token_capacity,
                 signatures[n].kind == "prefill",
