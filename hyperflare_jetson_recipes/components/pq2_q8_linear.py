@@ -200,8 +200,9 @@ def op_q4_0_folded_head_add_softcap_fp32(
     qs: torch.Tensor, scales: torch.Tensor,
     latent: torch.Tensor, bias: torch.Tensor, base_logits: torch.Tensor,
     out_fp32: torch.Tensor, softcap: float,
+    d_keep: torch.Tensor | None = None,
 ) -> None:
-    _pq2_q8_ext().q4_0_folded_head_add_softcap_fp32(qs, scales, latent, bias, base_logits, out_fp32, softcap)
+    _pq2_q8_ext().q4_0_folded_head_add_softcap_fp32(qs, scales, latent, bias, base_logits, out_fp32, softcap, d_keep)
 
 
 @torch.library.custom_op(
@@ -215,10 +216,11 @@ def op_q4_0_folded_head_top64_fp32(
     cand_keys: torch.Tensor, cand_vals: torch.Tensor,
     out_scores: torch.Tensor, out_ids: torch.Tensor,
     softcap: float,
+    d_keep: torch.Tensor | None = None,
 ) -> None:
     _pq2_q8_ext().q4_0_folded_head_top64_fp32(
         qs, scales, latent, bias, base_logits,
-        out_fp32, scratch_i32, cand_keys, cand_vals, out_scores, out_ids, softcap,
+        out_fp32, scratch_i32, cand_keys, cand_vals, out_scores, out_ids, softcap, d_keep,
     )
 
 

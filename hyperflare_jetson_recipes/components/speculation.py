@@ -51,16 +51,20 @@ _DISTRIBUTION_CHUNK_WIDTH = 1
 @triton.jit
 def _target_scores_kernel(
     Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
-    Scores, BlockMax,
+    Scores, BlockMax, ActiveM,
     hist_stride, mask_row_stride, mask_col_stride, candidate_stride,
     CAPACITY: tl.constexpr, WIDTH: tl.constexpr, V: tl.constexpr,
     PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
     HAS_3D_GRAMMAR: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
+    HAS_ACTIVE_M: tl.constexpr = False, COL_OFFSET: tl.constexpr = 0,
 ):
     pid0 = tl.program_id(0)
     block = tl.program_id(1)
     row = pid0 // WIDTH
     col = pid0 % WIDTH
+    if HAS_ACTIVE_M:
+        if col + COL_OFFSET >= tl.load(ActiveM):
+            return
     prefix = col + PREFIX_OFFSET
     safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
     token = block * BLOCK + tl.arange(0, BLOCK)
@@ -111,17 +115,21 @@ def _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY: tl.c
 @triton.jit
 def _target_scores_finish(
     BlockMax, Candidates, Slots, Generations, LiveRows, Generation, Status, TopK,
-    Params, GrammarEnabled, GrammarMaskCount, TokenLimits, Maximum, Valid, PackedTopK, PackedTopP,
+    Params, GrammarEnabled, GrammarMaskCount, TokenLimits, Maximum, Valid, PackedTopK, PackedTopP, ActiveM,
     candidate_stride, CAPACITY: tl.constexpr, BATCH: tl.constexpr, WIDTH: tl.constexpr,
     V: tl.constexpr, PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
     HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr, HAS_TOKEN_LIMITS: tl.constexpr,
     BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING_STATE: tl.constexpr,
-    COL_OFFSET: tl.constexpr = 0, TOTAL_WIDTH: tl.constexpr = 0,
+    COL_OFFSET: tl.constexpr = 0, TOTAL_WIDTH: tl.constexpr = 0, HAS_ACTIVE_M: tl.constexpr = False,
 ):
     pid0 = tl.program_id(0)
     row = pid0 // WIDTH
     col = pid0 % WIDTH
     global_col = col + COL_OFFSET
+    if HAS_ACTIVE_M:
+        if global_col >= tl.load(ActiveM):
+            tl.store(Valid + pid0, False)
+            return
     prefix = col + PREFIX_OFFSET
     block = tl.arange(0, BLOCK_COUNT)
     maxima = tl.load(BlockMax + pid0 * BLOCKS + block, mask=block < BLOCKS, other=-float("inf"))
@@ -158,8 +166,12 @@ def _target_scores_finish(
 
 
 @triton.jit
-def _mask_invalid_scores(Scores, Valid, V: tl.constexpr, BLOCK: tl.constexpr):
+def _mask_invalid_scores(Scores, Valid, ActiveM, V: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+                         HAS_ACTIVE_M: tl.constexpr = False, COL_OFFSET: tl.constexpr = 0):
     pid0 = tl.program_id(0)
+    if HAS_ACTIVE_M:
+        if (pid0 % WIDTH) + COL_OFFSET >= tl.load(ActiveM):
+            return
     if tl.load(Valid + pid0) != 0:
         return
     block = tl.program_id(1)
@@ -170,8 +182,13 @@ def _mask_invalid_scores(Scores, Valid, V: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _prob_check_blocks(Probs, BlockOk, BlockSum, V: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr):
+def _prob_check_blocks(Probs, BlockOk, BlockSum, Limits, COLUMNS: tl.constexpr, V: tl.constexpr,
+                       LIMITED: tl.constexpr, LIMIT_OFFSET: tl.constexpr,
+                       BLOCK: tl.constexpr, BLOCKS: tl.constexpr):
     row = tl.program_id(0)
+    if LIMITED:
+        if (row % COLUMNS) >= tl.load(Limits + (row // COLUMNS)) - LIMIT_OFFSET:
+            return
     block = tl.program_id(1)
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
@@ -183,8 +200,14 @@ def _prob_check_blocks(Probs, BlockOk, BlockSum, V: tl.constexpr, BLOCK: tl.cons
 
 
 @triton.jit
-def _prob_check_finish(BlockOk, BlockSum, ColOk, BLOCKS: tl.constexpr, REDUCE: tl.constexpr):
+def _prob_check_finish(BlockOk, BlockSum, ColOk, Limits, COLUMNS: tl.constexpr,
+                       LIMITED: tl.constexpr, LIMIT_OFFSET: tl.constexpr,
+                       BLOCKS: tl.constexpr, REDUCE: tl.constexpr):
     row = tl.program_id(0)
+    if LIMITED:
+        if (row % COLUMNS) >= tl.load(Limits + (row // COLUMNS)) - LIMIT_OFFSET:
+            tl.store(ColOk + row, True)
+            return
     idx = tl.arange(0, REDUCE)
     inside = idx < BLOCKS
     ok_vals = tl.load(BlockOk + row * BLOCKS + idx, mask=inside, other=1)
@@ -195,7 +218,12 @@ def _prob_check_finish(BlockOk, BlockSum, ColOk, BLOCKS: tl.constexpr, REDUCE: t
     tl.store(ColOk + row, col_ok)
 
 
-def _check_probabilities_valid(probabilities: torch.Tensor) -> torch.Tensor:
+def _check_probabilities_valid(
+    probabilities: torch.Tensor,
+    *,
+    token_limits: torch.Tensor | None = None,
+    limit_offset: int = 0,
+) -> torch.Tensor:
     batch, width, vocab = probabilities.shape
     if probabilities.device.type == "cuda":
         rows = batch * width
@@ -204,11 +232,15 @@ def _check_probabilities_valid(probabilities: torch.Tensor) -> torch.Tensor:
         block_ok = torch.empty((rows, blocks), dtype=torch.int32, device=probabilities.device)
         block_sum = torch.empty((rows, blocks), dtype=torch.float32, device=probabilities.device)
         col_ok = torch.empty((rows,), dtype=torch.bool, device=probabilities.device)
+        limited = token_limits is not None
+        limits_arg = col_ok if token_limits is None else token_limits
         torch.library.wrap_triton(_prob_check_blocks)[(rows, blocks)](
-            probabilities, block_ok, block_sum, V=vocab, BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
+            probabilities, block_ok, block_sum, limits_arg, COLUMNS=width, V=vocab,
+            LIMITED=limited, LIMIT_OFFSET=limit_offset, BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
         )
         torch.library.wrap_triton(_prob_check_finish)[(rows,)](
-            block_ok, block_sum, col_ok, BLOCKS=blocks, REDUCE=reduce_n,
+            block_ok, block_sum, col_ok, limits_arg, COLUMNS=width,
+            LIMITED=limited, LIMIT_OFFSET=limit_offset, BLOCKS=blocks, REDUCE=reduce_n,
         )
         return col_ok.view(batch, width)
     slices = _sliced(probabilities)
@@ -376,7 +408,7 @@ class PreparedSpeculativeDistributions:
 
     def _prepare_scores(
         self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None,
-        token_limits=None, col_offset=0, total_width=None,
+        token_limits=None, col_offset=0, total_width=None, d_active_m=None,
     ):
         state = self.state
         candidates = self.candidates if candidates is None else candidates
@@ -399,14 +431,17 @@ class PreparedSpeculativeDistributions:
             g_row_stride = gmask.stride(0)
             g_col_stride = gmask.stride(1) if has_3d else 0
             g_rows = gmask.shape[1] if has_3d else 0
+            has_active_m = d_active_m is not None
+            active_m_arg = slots if d_active_m is None else d_active_m
             block_max = torch.empty((batch * width, blocks), dtype=torch.float32, device=logits.device)
             torch.library.wrap_triton(_target_scores_kernel)[(batch * width, blocks)](
                 logits, state.histogram, candidates, slots, state.parameters,
-                gmask, state.grammar_enabled, scratch["scores"], block_max,
+                gmask, state.grammar_enabled, scratch["scores"], block_max, active_m_arg,
                 state.histogram.stride(0), g_row_stride, g_col_stride, candidates.stride(0),
                 CAPACITY=state.capacity, WIDTH=width, V=vocab,
                 PREFIX_OFFSET=eff_prefix_offset, MAX_PREFIX=max_prefix,
                 HAS_3D_GRAMMAR=has_3d, BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
+                HAS_ACTIVE_M=has_active_m, COL_OFFSET=col_offset,
                 enable_fp_fusion=False,
             )
             torch.library.wrap_triton(_target_scores_finish)[(batch * width,)](
@@ -415,13 +450,14 @@ class PreparedSpeculativeDistributions:
                 state.grammar_enabled, gcount,
                 slots if token_limits is None else token_limits,
                 scratch["maximum"], scratch["valid"],
-                scratch["packed_top_k"], scratch["packed_top_p"],
+                scratch["packed_top_k"], scratch["packed_top_p"], active_m_arg,
                 candidates.stride(0), CAPACITY=state.capacity, BATCH=batch,
                 WIDTH=width, V=vocab, PREFIX_OFFSET=eff_prefix_offset,
                 MAX_PREFIX=max_prefix, HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows,
                 HAS_TOKEN_LIMITS=token_limits is not None,
                 BLOCKS=blocks, BLOCK_COUNT=block_count, RUNNING_STATE=RUNNING,
                 COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
+                HAS_ACTIVE_M=has_active_m,
             )
             safe = slots.long().clamp(0, state.capacity - 1)
             return safe, state.parameters[safe]
@@ -500,7 +536,8 @@ class PreparedSpeculativeDistributions:
         self.candidates = self.rows = self.columns = None
         return self
 
-    def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None):
+    def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None,
+            token_limits=None, d_active_m=None):
         if not self._prepared:
             raise RuntimeError("probability filtering requires prepare() before capture")
         batch, width, vocab = logits.shape
@@ -512,6 +549,9 @@ class PreparedSpeculativeDistributions:
         if library_scratch is None:
             library_scratch = (torch.zeros(1024 * 1024, dtype=torch.uint8, device=logits.device),
                                torch.empty(1024 * 1024, dtype=torch.uint8, device=logits.device))
+        # Only skip dead score/mask passes when cw == 1 so scores_c always retains valid finite
+        # scores from col 0 (c0 = 0 always executes since d_active_m >= 1) before filter_probabilities_out.
+        active_m_eff = d_active_m if (d_active_m is not None and cw == 1) else None
         for c0 in range(0, width, cw):
             c1 = min(c0 + cw, width)
             cur_w = c1 - c0
@@ -552,11 +592,14 @@ class PreparedSpeculativeDistributions:
             _, params = self._prepare_scores(
                 chunk_scratch, logits_c, candidates=candidates, slots=slots,
                 generations=generations, live_rows=live_rows, token_limits=token_limits,
-                col_offset=c0, total_width=width,
+                col_offset=c0, total_width=width, d_active_m=active_m_eff,
             )
             if logits.device.type == "cuda":
+                has_active_m = active_m_eff is not None
+                active_m_arg = valid_c if active_m_eff is None else active_m_eff
                 torch.library.wrap_triton(_mask_invalid_scores)[(batch * cur_w, triton.cdiv(vocab, _SCORE_BLOCK))](
-                    scores_c, valid_c, V=vocab, BLOCK=_SCORE_BLOCK,
+                    scores_c, valid_c, active_m_arg, V=vocab, WIDTH=cur_w, BLOCK=_SCORE_BLOCK,
+                    HAS_ACTIVE_M=has_active_m, COL_OFFSET=c0,
                 )
             else:
                 dummy = torch.where(self.vocab_ids == 0, 0., -torch.inf)
@@ -564,7 +607,7 @@ class PreparedSpeculativeDistributions:
             flat = scores_c.view(-1, vocab)
             filter_probabilities_out(flat, top_k_c, top_p_c,
                 *library_scratch, probs_c.view_as(flat), scratch["top_p_workspace"])
-            self.normalization.run(probs_c, params, probs_c, valid_c)
+            self.normalization.run(probs_c, params, probs_c, valid_c, d_active_m=active_m_eff, col_offset=c0)
             if copy_back:
                 probabilities[:, c0:c1].copy_(probs_c)
                 valid_full[:, c0:c1].copy_(valid_c)
@@ -735,10 +778,10 @@ class PreparedStochasticVerification:
             valid &= (((drafts >= 0) & (drafts < self.state.vocab_size)) | ~draft_used).all(-1)
             valid &= (token_limits >= 1) & (token_limits <= target_probs.shape[1])
             ids = torch.where(draft_used, drafts, 0)
-        for probabilities, used in ((draft_probs, draft_used), (target_probs, target_used)):
+        for probabilities, used, offset in ((draft_probs, draft_used, 1), (target_probs, target_used, 0)):
             if probabilities.shape[1] == 0:
                 continue
-            col_ok = _check_probabilities_valid(probabilities)
+            col_ok = _check_probabilities_valid(probabilities, token_limits=token_limits, limit_offset=offset)
             if used is not None:
                 col_ok = col_ok | ~used
             valid &= col_ok.all(-1)

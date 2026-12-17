@@ -71,6 +71,38 @@ def recurrent_gate(raw: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor
     return new_state, latent
 
 
+def tailskip_online_step(
+    c_i: torch.Tensor,
+    s_prob: torch.Tensor,
+    open_lane: torch.Tensor,
+    econ_len: torch.Tensor,
+    can_try: torch.Tensor,
+    *,
+    step_index: int,
+    min_survival_cutoff: float,
+    min_l: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Advance causal FP64 cumulative-survival state by one draft step online.
+
+    Returns ``(next_s_prob, next_open_lane, next_econ_len)`` where ``next_open_lane``
+    immediately closes any lane whose cumulative survival has fallen below
+    ``min_survival_cutoff`` once ``cand_l >= min_l``, enabling subsequent draft steps to
+    early-exit on device without host synchronization.
+    """
+    cur_l = step_index + 1
+    cand_l = step_index + 2
+    c_f64 = c_i.to(torch.float64)
+    finite_prob = torch.isfinite(c_f64) & (c_f64 >= 0.0) & (c_f64 <= 1.0)
+    next_s = torch.where(can_try, s_prob * torch.where(finite_prob, c_f64, 0.0), s_prob)
+    allow = (cur_l < min_l) | (finite_prob & (next_s >= min_survival_cutoff))
+    admitted = can_try & allow
+    next_econ = torch.where(admitted, cand_l, econ_len)
+    # Valid probabilities are <= 1.0, so cumulative survival is monotonically non-increasing:
+    # once cand_l >= min_l, any lane below cutoff (or non-finite) cannot pass step_index + 1.
+    next_open = admitted & ((cand_l < min_l) | (finite_prob & (next_s >= min_survival_cutoff)))
+    return next_s, next_open, next_econ
+
+
 def compute_tailskip_effective_limits(
     step_confidences: torch.Tensor,
     limits: torch.Tensor,
@@ -93,15 +125,17 @@ def compute_tailskip_effective_limits(
     open_lane = active.clone()
     econ_len = torch.ones((b,), dtype=torch.int64, device=device)
     for i in range(d):
-        cur_l = i + 1
-        cand_l = i + 2
-        c_i = step_confidences[:, i].to(torch.float64)
-        can_try = open_lane & (cand_l <= limits_i64)
-        finite_prob = torch.isfinite(c_i) & (c_i >= 0.0) & (c_i <= 1.0)
-        s_prob = torch.where(can_try, s_prob * torch.where(finite_prob, c_i, 0.0), s_prob)
-        allow = (cur_l < min_l) | (finite_prob & (s_prob >= min_survival_cutoff))
-        open_lane = can_try & allow
-        econ_len = torch.where(open_lane, cand_l, econ_len)
+        can_try = open_lane & ((i + 2) <= limits_i64)
+        s_prob, open_lane, econ_len = tailskip_online_step(
+            step_confidences[:, i],
+            s_prob,
+            open_lane,
+            econ_len,
+            can_try,
+            step_index=i,
+            min_survival_cutoff=min_survival_cutoff,
+            min_l=min_l,
+        )
     return torch.where(active, torch.minimum(limits_i64, econ_len), limits_i64).to(torch.int32)
 
 
@@ -553,6 +587,7 @@ class PreparedDSparkRound:
         disk_embed=None,
         tailskip_min_survival: float | None = None,
         tailskip_min_l: int = 2,
+        support_tailskip_early_exit: bool = False,
     ):
         if weights.dspark is None or weights.config.draft is None:
             raise ValueError("PreparedDSparkRound requires loaded DSpark weights")
@@ -571,6 +606,7 @@ class PreparedDSparkRound:
         self.draft_generation = draft_generation
         self.draft_offset = draft_offset
         self.device = device
+        self.support_tailskip_early_exit = bool(support_tailskip_early_exit or tailskip_min_survival is not None)
 
         cfg = self.config
         dc = self.dc
@@ -598,8 +634,9 @@ class PreparedDSparkRound:
         )
 
         V = cfg.valid_vocabulary
-        # Chunk w>=8 target-distribution scoring to width=1 so scores+softmax fit in PyTorch's small pool;
-        # keep w<=6 batched (cw=width) to avoid 6x AirTopP/OnlineSoftmax launch overhead at D=5 (w=6).
+        # Chunk w>=8 target-distribution scoring to width=1 so scores+softmax fit in PyTorch's small pool
+        # instead of triggering an extra 20 MiB large-pool slab in the shared CUDA graph capture pool.
+        # Keep w<8 batched (cw=width): single batched FlashInfer filter_probabilities_out beats serial cw=1 on SM87.
         target_chunk_width = 1 if width >= 8 else width
         self.sampling_layouts = {
             "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, V, chunk_width=target_chunk_width),
@@ -644,6 +681,7 @@ class PreparedDSparkRound:
                 if self._use_top64_shortlist
                 else None
             )
+            keep_ex = torch.ones((1,), dtype=torch.int32, device=device) if self.support_tailskip_early_exit else None
             self.proposals = tuple(
                 PreparedDraftDistribution(
                     draft_logits_ex,
@@ -654,6 +692,7 @@ class PreparedDSparkRound:
                     offset=off_ex,
                     sampled=samp_ex,
                     workspace=prop_scratch,
+                    keep_flag=keep_ex,
                 )
                 for i in range(width - 1)
             )
@@ -719,6 +758,8 @@ class PreparedDSparkRound:
             val = float(min_survival_cutoff)
             if not (math.isfinite(val) and 0.0 < val <= 1.0):
                 raise ValueError("min_survival_cutoff must be finite and in (0, 1]")
+            if self.width > 1 and not self.support_tailskip_early_exit:
+                raise RuntimeError("set_tailskip requires constructing PreparedDSparkRound with support_tailskip_early_exit=True")
             self.tailskip_cutoff = val
         else:
             self.tailskip_cutoff = None
@@ -726,7 +767,9 @@ class PreparedDSparkRound:
             raise ValueError("min_l must be a positive integer")
         self.tailskip_min_l = min_l
         self.proposal_confidence = proposal_confidence if self.tailskip_cutoff is not None else None
-        self.target_decoder.enable_verify_active_m = self.tailskip_cutoff is not None
+        self.target_decoder.enable_verify_active_m = (
+            self.tailskip_cutoff is not None and self.width > self.tailskip_min_l
+        )
 
     def _role_scratch(self, role: str, device: torch.device):
         return {
@@ -831,12 +874,25 @@ class PreparedDSparkRound:
                 top64_cand_vals = torch.empty((b, 2048), dtype=torch.float32, device=device)
                 shortlist_scores = torch.empty((b, 64), dtype=torch.float32, device=device)
                 shortlist_ids = torch.empty((b, 64), dtype=torch.int64, device=device)
-            step_conf = (
-                torch.empty((b, w - 1), dtype=torch.float32, device=device)
-                if self.tailskip_cutoff is not None
-                else None
-            )
+            tailskip_active = self.tailskip_cutoff is not None
+            online_prune = tailskip_active and (w > self.tailskip_min_l)
+            limits_i64 = limits.to(torch.int64)
+            if online_prune:
+                s_prob = torch.ones((b,), dtype=torch.float64, device=device)
+                open_lane = active.clone()
+                econ_len = torch.ones((b,), dtype=torch.int64, device=device)
+                step_conf = torch.zeros((b, w - 1), dtype=torch.float32, device=device)
+            elif tailskip_active:
+                step_conf = torch.zeros((b, w - 1), dtype=torch.float32, device=device)
+            else:
+                step_conf = None
             for i, proposal in enumerate(self.proposals):
+                if online_prune:
+                    can_try = open_lane & ((i + 2) <= limits_i64)
+                    d_keep = can_try.any().to(torch.int32).reshape(1)
+                else:
+                    can_try = None
+                    d_keep = None
                 fixed = fixed_all[:, i].contiguous()
                 emb = q4_0_embedding(
                     rec.embedding.qs, rec.embedding.scales, markov_token.to(torch.int32),
@@ -863,6 +919,7 @@ class PreparedDSparkRound:
                         shortlist_scores,
                         shortlist_ids,
                         float(softcap),
+                        d_keep=d_keep,
                     )
                     prop_probs = proposal.run(
                         prop_scratch,
@@ -872,6 +929,7 @@ class PreparedDSparkRound:
                         seed=seed,
                         offset=base_offset + 4 * i,
                         sampled=sampled,
+                        d_keep=d_keep,
                     )
                 else:
                     if dc.markov_rank == 256:
@@ -883,6 +941,7 @@ class PreparedDSparkRound:
                             base_logits[:, i].contiguous(),
                             step_logits.view(b, V),
                             float(softcap),
+                            d_keep=d_keep,
                         )
                     else:
                         corr = self.draft.folded_head(latent)
@@ -899,28 +958,47 @@ class PreparedDSparkRound:
                         seed=seed,
                         offset=base_offset + 4 * i,
                         sampled=sampled,
+                        d_keep=d_keep,
                     )
-                drafts[:, i].copy_(sampled)
-                if b > 1:
-                    probabilities[:, i].copy_(prop_probs[:, 0])
-                if step_conf is not None:
+                if online_prune:
+                    assert can_try is not None and step_conf is not None
+                    drafts[:, i].copy_(torch.where(can_try, sampled, 0))
+                    if b > 1:
+                        probabilities[:, i].copy_(prop_probs[:, 0])
                     safe_sampled = sampled.clamp(0, V - 1)
-                    step_conf[:, i].copy_(prop_probs[:, 0].gather(1, safe_sampled[:, None]).squeeze(1))
-                valid_draft[:, i].copy_(prop_scratch["valid"][:, 0] & active & (i < limits - 1))
-                markov_token = sampled.clone()
+                    c_i = torch.where(can_try, prop_probs[:, 0].gather(1, safe_sampled[:, None]).squeeze(1), 0.0)
+                    step_conf[:, i].copy_(c_i)
+                    s_prob, open_lane, econ_len = tailskip_online_step(
+                        c_i,
+                        s_prob,
+                        open_lane,
+                        econ_len,
+                        can_try,
+                        step_index=i,
+                        min_survival_cutoff=self.tailskip_cutoff,
+                        min_l=self.tailskip_min_l,
+                    )
+                    valid_draft[:, i].copy_(prop_scratch["valid"][:, 0] & can_try & (i < limits - 1))
+                    markov_token = torch.where(can_try, sampled, 0)
+                else:
+                    drafts[:, i].copy_(sampled)
+                    if b > 1:
+                        probabilities[:, i].copy_(prop_probs[:, 0])
+                    if step_conf is not None:
+                        safe_sampled = sampled.clamp(0, V - 1)
+                        step_conf[:, i].copy_(prop_probs[:, 0].gather(1, safe_sampled[:, None]).squeeze(1))
+                    valid_draft[:, i].copy_(prop_scratch["valid"][:, 0] & active & (i < limits - 1))
+                    markov_token = sampled.clone()
             if self._use_top64_shortlist:
                 del top64_scratch, top64_cand_keys, top64_cand_vals, shortlist_scores, shortlist_ids
             del step_logits, prop_scratch, base_logits, pos_hidden, rnn_ctx, rnn_state, fixed_all, rnn_ctx_rep
-            if step_conf is not None:
-                eff_limit = compute_tailskip_effective_limits(
-                    step_conf,
-                    limits,
-                    active,
-                    min_survival_cutoff=self.tailskip_cutoff,
-                    min_l=self.tailskip_min_l,
-                )
-                draft_cols = torch.arange(w - 1, device=device)[None, :]
-                valid_draft = valid_draft & (draft_cols < (eff_limit[:, None] - 1))
+            if tailskip_active:
+                assert step_conf is not None
+                if online_prune:
+                    eff_limit = torch.where(active, torch.minimum(limits_i64, econ_len), limits_i64).to(torch.int32)
+                    draft_cols = torch.arange(w - 1, device=device)[None, :]
+                    valid_draft = valid_draft & (draft_cols < (eff_limit[:, None] - 1))
+                    del s_prob, open_lane, econ_len
                 if self.proposal_confidence is not None and w > 1:
                     pub = format_tailskip_proposal_confidence(step_conf, eff_limit, limits, active)
                     frame_idx = self.frame[0].to(torch.int64)
@@ -969,10 +1047,15 @@ class PreparedDSparkRound:
         )
         del precomputed_target_embed
         self.target_decoder.last_auxiliary = None
-        tl_kw = {"token_limits": eff_limit} if self.tailskip_cutoff is not None else {}
+        tl_kw = {"token_limits": eff_limit} if (self.tailskip_cutoff is not None and w > self.tailskip_min_l) else {}
+        td_active_m = (
+            eff_limit.amax().clamp_min(1).to(torch.int32).reshape(1)
+            if (self.tailskip_cutoff is not None and w > self.tailskip_min_l)
+            else None
+        )
         target_scratch = self._role_scratch("target", device)
         logits_bw = logits.view(b, w, V)
-        self.target_dist.run(target_scratch, logits_bw, candidates=drafts, **tl_kw)
+        self.target_dist.run(target_scratch, logits_bw, candidates=drafts, d_active_m=td_active_m, **tl_kw)
         target_probs = target_scratch.pop("probabilities")
         target_valid = target_scratch.pop("valid")
         del target_scratch
