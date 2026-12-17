@@ -7,9 +7,12 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+import gc
 import hashlib
 import json
+import math
 from pathlib import Path
+import statistics
 
 import torch
 
@@ -45,6 +48,7 @@ from ignition.progress import phase
 from hyperflare_jetson_recipes.components.fa2_sm87 import FA2SM87Workspace
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
 from hyperflare_jetson_recipes.components.runtime_helpers import (
+    Metadata,
     PreparedBatch,
     PreparedGeneration,
     PreparedMaintenance,
@@ -111,6 +115,44 @@ class Inkling2MiniParameters(RecipeParameters):
         help="M=2 B4b_10 IMAD percentage (100 = tight_reg 32w/SM peak speed, 0 = low-power oc3-free)",
     )
 
+    tailskip: str = param(
+        "off",
+        flag="--tailskip",
+        group="advanced options",
+        choices=("off", "auto", "on"),
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="off",
+        help=(
+            "prune low-survival speculative verification tails via causal confidence cutoff "
+            "(auto calibrates from same-graph verify latency at floor max(min_l, 2))"
+        ),
+        status_label=lambda v: f"tailskip ({v})" if v != "off" else None,
+    )
+
+    tailskip_min_survival: float | None = param(
+        None,
+        flag="--tailskip-min-survival",
+        value_type=float,
+        min_value=0.0,
+        max_value=1.0,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        help="explicit cumulative survival cutoff in (0, 1] for --tailskip on",
+    )
+
+    tailskip_min_l: int = param(
+        2,
+        flag="--tailskip-min-l",
+        value_type=int,
+        min_value=1,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        help="minimum admitted speculative token length per active lane before TailSkip pruning",
+    )
+
     def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Inkling2MiniParameters:
         explicit = explicit_flags_from_args(args)
         resolved = super().resolve(args, configuration, alias, context)
@@ -133,6 +175,18 @@ class Inkling2MiniParameters(RecipeParameters):
             raise UsageError(
                 f"unsupported --moe-b4-m2-imad {resolved.moe_b4_m2_imad!r}; expected 0 or 100"
             )
+        if resolved.tailskip not in ("off", "auto", "on"):
+            raise UsageError(f"unsupported --tailskip {resolved.tailskip!r}; expected 'off', 'auto', or 'on'")
+        if resolved.tailskip_min_survival is not None:
+            if not (math.isfinite(resolved.tailskip_min_survival) and 0.0 < resolved.tailskip_min_survival <= 1.0):
+                raise UsageError("--tailskip-min-survival must be finite and in (0.0, 1.0]")
+            if resolved.tailskip != "on":
+                raise UsageError("--tailskip-min-survival requires --tailskip on")
+        if type(resolved.tailskip_min_l) is not int or resolved.tailskip_min_l < 1:
+            raise UsageError("--tailskip-min-l must be an integer >= 1")
+        drafting = resolved.speculation is not None and resolved.speculation.draft_tokens > 0
+        if resolved.tailskip != "off" and not drafting:
+            raise UsageError("--tailskip requires positive DSpark draft depth (--mtp-draft-tokens >= 1)")
         return resolved
 
     def adjust_rank_costs(self, costs, context):
@@ -202,6 +256,224 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def completion_token_capacity(self) -> int:
         return max((w for _, w in self.speculative_shapes), default=1) if self.dspark else 1
+
+    @property
+    def tailskip(self) -> str:
+        return self.parameters.tailskip
+
+    @property
+    def tailskip_min_survival(self) -> float | None:
+        return self.parameters.tailskip_min_survival
+
+    @property
+    def tailskip_min_l(self) -> int:
+        return self.parameters.tailskip_min_l
+
+
+def derive_tailskip_cutoff(t_floor_ms: float, t_full_ms: float, steps: int = 6) -> float | None:
+    """Derive a causal survival cutoff from paired same-graph verify timings.
+
+    Returns ``None`` (AUTO-OFF, unmodified stock graph) for invalid or non-finite timings
+    and on flat or low-slope hardware where skipping dead verify rows does not save enough
+    time to justify pruning.
+    """
+    if type(steps) is not int or steps < 1:
+        return None
+    if not (math.isfinite(t_floor_ms) and math.isfinite(t_full_ms)):
+        return None
+    if not (t_floor_ms > 0.0 and t_full_ms > 0.0):
+        return None
+    slope_ratio = t_full_ms / t_floor_ms
+    delta_t_ms = (t_full_ms - t_floor_ms) / float(steps)
+    t_typ_ms = 0.5 * (t_full_ms + t_floor_ms)
+    if slope_ratio < 1.15 or delta_t_ms < 0.40 or (delta_t_ms / t_typ_ms) < 0.025:
+        return None
+    return round(min(max(2.0 * (delta_t_ms / t_typ_ms), 0.08), 0.22), 4)
+
+
+def _calibrate_tailskip_cutoff(
+    forwards,
+    *,
+    config: PreparationConfig,
+    cfg: Inkling2MiniConfig,
+    blocks: int,
+    device: torch.device,
+    pool: ContinuationPool,
+    core_storage=None,
+    progress=None,
+) -> float | None:
+    """Configure or auto-calibrate TailSkip across prepared DSpark speculative rounds.
+
+    In ``auto`` mode, captures one disposable ``B=1`` verify CUDA graph strictly inside
+    ``core_storage.transient()`` + local ``MemPool`` so zero calibration bytes leak into
+    ``graph_pool``, measures paired same-graph latency at ``min_l_cal = max(min_l, 2)``
+    versus ``p_cal = max(speculative_widths)`` using distinct token IDs so MoE routing
+    activates realistic expert unions, and configures all speculative rounds accordingly.
+    """
+    def _emit(msg: str) -> None:
+        if progress is not None:
+            progress(msg)
+        else:
+            print(msg, flush=True)
+
+    if config.tailskip == "off":
+        return None
+    rounds = [f for f in forwards.values() if isinstance(f, PreparedDSparkRound)]
+    if not rounds:
+        raise ValueError(f"--tailskip {config.tailskip} found no prepared DSpark speculative rounds")
+
+    if config.tailskip == "on":
+        cutoff = 0.15 if config.tailskip_min_survival is None else float(config.tailskip_min_survival)
+        for op in rounds:
+            op.set_tailskip(cutoff, config.tailskip_min_l)
+        _emit(f"TailSkip explicit ON: min_survival={cutoff:.4f} min_l={config.tailskip_min_l}")
+        return cutoff
+
+    min_l_cal = max(int(config.tailskip_min_l), 2)
+    b1 = [op for op in rounds if op.batch == 1 and op.width > min_l_cal]
+    if not b1:
+        _emit(
+            f"TailSkip auto-calibration skipped (no B=1 speculative round with width > {min_l_cal}) "
+            "-> AUTO-OFF (unmodified stock graph)"
+        )
+        return None
+
+    cand = next((op for op in b1 if op.width == 8), None) or max(b1, key=lambda op: op.width)
+    p_cal = int(cand.width)
+    steps = p_cal - min_l_cal
+    verify_decoder = cand.target_decoder
+    transient_ctx = nullcontext() if core_storage is None else core_storage.transient()
+    cal_stream = _warmup_stream(device)
+
+    def _run_calibration() -> tuple[float, float]:
+        cal_graph = None
+        cal_pool = torch.cuda.MemPool()
+        prev_active_m = verify_decoder.enable_verify_active_m
+        verify_decoder.enable_verify_active_m = True
+        try:
+            # Distinct non-degenerate token IDs + nonzero context position so all K_top=8
+            # experts per token route realistically (avoiding collapsed identical-token routing).
+            full_tokens = torch.tensor(
+                [(100 + 997 * i) % cfg.valid_vocabulary for i in range(p_cal)],
+                dtype=torch.int64,
+                device=device,
+            )
+            starts = torch.tensor([64], dtype=torch.int64, device=device)
+            lengths = torch.tensor([p_cal], dtype=torch.int32, device=device)
+            query_start_loc = torch.tensor([0, p_cal], dtype=torch.int32, device=device)
+            live_counts = torch.tensor([p_cal, 1], dtype=torch.int32, device=device)
+            state_rows = torch.tensor([1], dtype=torch.int64, device=device)
+            requests_idx = torch.zeros((p_cal,), dtype=torch.int64, device=device)
+            sample_indices = torch.arange(p_cal, dtype=torch.int64, device=device)
+            positions = (64 + sample_indices).to(torch.int64)
+            page_table = torch.full((1, blocks), -1, dtype=torch.int32, device=device)
+            page_table[0, 0] = 0
+            if blocks > 1:
+                page_table[0, 1] = 1
+            token_ids = full_tokens.clone()
+            cal_meta = Metadata(
+                token_ids=token_ids,
+                sample_indices=sample_indices,
+                query_start_loc=query_start_loc,
+                state_rows=state_rows,
+                starts=starts,
+                lengths=lengths,
+                requests=requests_idx,
+                positions=positions,
+                page_table=page_table,
+                token_page_table=page_table.expand(p_cal, -1),
+                live_counts=live_counts,
+                max_query_tokens=p_cal,
+            )
+
+            floor_lengths = torch.tensor([min_l_cal], dtype=torch.int32, device=device)
+            full_lengths = torch.tensor([p_cal], dtype=torch.int32, device=device)
+            floor_cu = torch.tensor([0, min_l_cal], dtype=torch.int32, device=device)
+            full_cu = torch.tensor([0, p_cal], dtype=torch.int32, device=device)
+            floor_live = torch.tensor([min_l_cal, 1], dtype=torch.int32, device=device)
+            full_live = torch.tensor([p_cal, 1], dtype=torch.int32, device=device)
+            floor_pos = torch.where(sample_indices < min_l_cal, 64 + sample_indices, -1).to(torch.int64)
+            full_pos = (64 + sample_indices).to(torch.int64)
+            floor_toks = torch.where(sample_indices < min_l_cal, full_tokens, 0).to(torch.int64)
+
+            def _set_len(is_full: bool) -> None:
+                lengths.copy_(full_lengths if is_full else floor_lengths)
+                query_start_loc.copy_(full_cu if is_full else floor_cu)
+                live_counts.copy_(full_live if is_full else floor_live)
+                positions.copy_(full_pos if is_full else floor_pos)
+                token_ids.copy_(full_tokens if is_full else floor_toks)
+
+            _set_len(True)
+            torch.cuda.synchronize(device)
+            with torch.cuda.stream(cal_stream):
+                verify_decoder(cal_meta, return_verify_extras=False)
+                verify_decoder.last_auxiliary = None
+            cal_stream.synchronize()
+
+            cal_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cal_graph, pool=cal_pool.id, stream=cal_stream):
+                verify_decoder(cal_meta, return_verify_extras=False)
+            verify_decoder.last_auxiliary = None
+            cal_stream.synchronize()
+
+            for _ in range(5):
+                for is_full in (False, True):
+                    with torch.cuda.stream(cal_stream):
+                        _set_len(is_full)
+                        cal_graph.replay()
+                    cal_stream.synchronize()
+
+            floor_samples: list[float] = []
+            full_samples: list[float] = []
+            ev_start = torch.cuda.Event(enable_timing=True)
+            ev_end = torch.cuda.Event(enable_timing=True)
+            for pair_idx in range(15):
+                order = (False, True) if (pair_idx & 1) == 0 else (True, False)
+                for is_full in order:
+                    with torch.cuda.stream(cal_stream):
+                        _set_len(is_full)
+                        ev_start.record(cal_stream)
+                        cal_graph.replay()
+                        ev_end.record(cal_stream)
+                    ev_end.synchronize()
+                    ms = float(ev_start.elapsed_time(ev_end))
+                    (full_samples if is_full else floor_samples).append(ms)
+            return float(statistics.median(floor_samples)), float(statistics.median(full_samples))
+        finally:
+            verify_decoder.enable_verify_active_m = prev_active_m
+            verify_decoder.last_auxiliary = None
+            torch.cuda.synchronize(device)
+            if cal_graph is not None:
+                cal_graph.reset()
+                del cal_graph
+            del cal_pool
+
+    pool.clear_for_preparation()
+    try:
+        with torch.no_grad(), transient_ctx:
+            t_floor_ms, t_full_ms = _run_calibration()
+            gc.collect()
+    finally:
+        pool.clear_for_preparation()
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+
+    cutoff = derive_tailskip_cutoff(t_floor_ms, t_full_ms, steps=steps)
+    for op in rounds:
+        op.set_tailskip(cutoff, config.tailskip_min_l)
+    slope = (t_full_ms / t_floor_ms) if (math.isfinite(t_floor_ms) and t_floor_ms > 0.0) else 0.0
+    dt = (t_full_ms - t_floor_ms) / float(steps) if (math.isfinite(t_floor_ms) and math.isfinite(t_full_ms)) else 0.0
+    status = (
+        f"AUTO-ON min_survival={cutoff:.4f} min_l={config.tailskip_min_l}"
+        if cutoff is not None
+        else "AUTO-OFF (unmodified stock graph)"
+    )
+    _emit(
+        f"TailSkip auto-calibration (P={p_cal}, L={min_l_cal}->{p_cal}): "
+        f"t_floor={t_floor_ms:.2f}ms t_full={t_full_ms:.2f}ms slope={slope:.2f}x "
+        f"delta_t={dt:.2f}ms/tok -> {status}"
+    )
+    return cutoff
 
 
 @with_autotune_effort
@@ -498,6 +770,40 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     with phase(progress, "Prepare and tune kernels") as stage:
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
 
+    tailskip_cutoff = None
+    if dspark_enabled and config.tailskip != "off":
+        with phase(progress, "Calibrate TailSkip cutoff"):
+            tailskip_cutoff = _calibrate_tailskip_cutoff(
+                forwards,
+                config=config,
+                cfg=cfg,
+                blocks=blocks,
+                device=device,
+                pool=pool,
+                core_storage=core_storage,
+                progress=progress,
+            )
+        if tailskip_cutoff is not None:
+            if completion_tokens > 1:
+                proposal_confidence = torch.zeros(
+                    (2, slots, completion_tokens - 1), dtype=torch.float32, device=device
+                )
+                buffers["proposal_confidence"] = proposal_confidence
+                for name, op in forwards.items():
+                    if isinstance(op, PreparedDSparkRound) and op.width > 1:
+                        op.set_tailskip(
+                            tailskip_cutoff,
+                            config.tailskip_min_l,
+                            proposal_confidence=proposal_confidence,
+                        )
+                        signatures[name] = replace(signatures[name], confidence_width=op.width - 1)
+            identity_payload["tailskip"] = {
+                "mode": config.tailskip,
+                "cutoff": tailskip_cutoff,
+                "min_l": config.tailskip_min_l,
+            }
+            identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
 
@@ -614,6 +920,15 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         compiled_decoder=False,
         vision_enabled=vision_enabled,
         **({} if vision_state is None else {"vision_feature_bytes": vision_state.arena.nbytes}),
+        **(
+            {}
+            if tailskip_cutoff is None
+            else {
+                "tailskip_mode": config.tailskip,
+                "tailskip_cutoff": tailskip_cutoff,
+                "tailskip_min_l": config.tailskip_min_l,
+            }
+        ),
     )
 
     scratch_zero_tensors = [
