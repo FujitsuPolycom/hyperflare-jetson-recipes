@@ -88,7 +88,7 @@ class LayerControllers:
     "k_sconv_static", "v_sconv_static", "k_sconv_proj", "v_sconv_proj",
     "attn_sconv", "mlp_sconv",
     "router_w", "router_bias",
-    "w13_weight", "w2_weight", "fwht128_signs_in", "fwht128_signs_down",
+    "w13_weight", "w2_weight", "w13_q26", "w13_scales", "w2_q26", "w2_scales", "fwht128_signs_in", "fwht128_signs_down",
     "controllers",
 ))
 @dataclass
@@ -125,13 +125,19 @@ class Inkling2MiniLayerWeights:
     # MoE router + natively packed block_ptq1_0 experts with FWHT-128 signs
     router_w: torch.Tensor                # BF16 [E, H] (checkpoint-native BF16; saves 13.5 MiB & 2x DRAM)
     router_bias: torch.Tensor             # FP32 [E]
-    w13_weight: torch.Tensor              # uint8 [E, 2*I, (H//128)*28]
-    w2_weight: torch.Tensor               # uint8 [E, H, (I//128)*28]
     fwht128_signs_in: torch.Tensor        # FP32 [H]
     fwht128_signs_down: torch.Tensor      # FP32 [I]
 
     # Loop controllers (present for core_start <= index < core_end)
     controllers: LayerControllers | None
+
+    # Mutually exclusive MoE weight banks (legacy B0 28B AoS vs v3.4 B4b_10 26B+2B split, +0 B VRAM)
+    w13_weight: torch.Tensor | None = None   # uint8 [E, 2*I, (H//128)*28]
+    w2_weight: torch.Tensor | None = None    # uint8 [E, H, (I//128)*28]
+    w13_q26: torch.Tensor | None = None      # uint8 [E, I//16, (H//128)//2, 1664]
+    w13_scales: torch.Tensor | None = None   # int32 [E, I//16, (H//128)//2, 32]
+    w2_q26: torch.Tensor | None = None       # uint8 [E, H//64, I//128, 1664]
+    w2_scales: torch.Tensor | None = None    # int32 [E, H//64, I//128, 32]
 
 
 @weight_container((
@@ -385,6 +391,7 @@ class Inkling2MiniWeights:
     layers: tuple[Inkling2MiniLayerWeights, ...]
     dspark: DSparkWeights | None = None
     vision: Inkling2VisionWeights | None = None
+    moe_b4_m2_imad: int = 100
 
     @property
     def allocated_bytes(self) -> int:
@@ -411,14 +418,28 @@ class Inkling2MiniWeights:
                 + (0 if lw.v_sconv_proj is None else lw.v_sconv_proj.nbytes)
                 + lw.attn_sconv.nbytes + lw.mlp_sconv.nbytes
                 + lw.router_w.nbytes + lw.router_bias.nbytes
-                + lw.w13_weight.nbytes + lw.w2_weight.nbytes
+                + (0 if lw.w13_weight is None else lw.w13_weight.nbytes)
+                + (0 if lw.w2_weight is None else lw.w2_weight.nbytes)
+                + (0 if lw.w13_q26 is None else lw.w13_q26.nbytes)
+                + (0 if lw.w13_scales is None else lw.w13_scales.nbytes)
+                + (0 if lw.w2_q26 is None else lw.w2_q26.nbytes)
+                + (0 if lw.w2_scales is None else lw.w2_scales.nbytes)
                 + lw.fwht128_signs_in.nbytes + lw.fwht128_signs_down.nbytes
                 + (0 if lw.controllers is None else lw.controllers.nbytes)
             )
         return int(total)
 
     @classmethod
-    def load(cls, snapshot: Path, device: torch.device, *, load_dspark: bool = False, load_vision: bool = False) -> Inkling2MiniWeights:
+    def load(
+        cls,
+        snapshot: Path,
+        device: torch.device,
+        *,
+        load_dspark: bool = False,
+        load_vision: bool = False,
+        moe_layout: str | None = None,
+        moe_b4_m2_imad: int = 100,
+    ) -> Inkling2MiniWeights:
         from safetensors import safe_open
 
         snapshot = Path(snapshot).resolve()
@@ -550,13 +571,41 @@ class Inkling2MiniWeights:
         _drop_page_cache(frozen_path)
 
         # Stream natively packed block_ptq1_0 expert shards one layer at a time (zero re-quantization!)
+        if moe_layout not in (None, "b0", "b4b_10"):
+            raise ValueError(f"Unsupported moe_layout={moe_layout!r}; expected None, 'b0', or 'b4b_10'")
+        if int(moe_b4_m2_imad) not in (0, 100):
+            raise ValueError(f"Unsupported moe_b4_m2_imad={moe_b4_m2_imad!r}; expected 0 or 100")
+        use_b4b10 = (moe_layout == "b4b_10")
+        if use_b4b10:
+            from hyperflare_jetson_recipes.components.ptq1_0_moe import (
+                op_repack_b4_w13_into,
+                op_repack_b4_w2_into,
+            )
+            from ignition.preparation.persistent import persistent_empty
         layers: list[Inkling2MiniLayerWeights] = []
         for l in range(cfg.layers):
             prefix = f"model.llm.layers.{l}.mlp.experts"
             shard_path = snapshot / weight_map[f"{prefix}.w13_weight"]
             with safe_open(str(shard_path), framework="pt", device="cpu") as f_exp:
-                w13 = _persist(f_exp.get_tensor(f"{prefix}.w13_weight"), device, torch.uint8)
-                w2 = _persist(f_exp.get_tensor(f"{prefix}.w2_weight"), device, torch.uint8)
+                if use_b4b10:
+                    w13_tmp = f_exp.get_tensor(f"{prefix}.w13_weight").to(device=device, dtype=torch.uint8)
+                    E_l, two_I, b13 = int(w13_tmp.shape[0]), int(w13_tmp.shape[1]), int(w13_tmp.shape[2])
+                    I_l, bpr_H = two_I // 2, b13 // 28
+                    w13_q26 = persistent_empty((E_l, I_l // 16, bpr_H // 2, 1664), torch.uint8, device)
+                    w13_scales = persistent_empty((E_l, I_l // 16, bpr_H // 2, 32), torch.int32, device)
+                    op_repack_b4_w13_into(w13_tmp, w13_q26, w13_scales, 1)
+                    del w13_tmp
+                    w2_tmp = f_exp.get_tensor(f"{prefix}.w2_weight").to(device=device, dtype=torch.uint8)
+                    H_l, bpr_I = int(w2_tmp.shape[1]), int(w2_tmp.shape[2]) // 28
+                    w2_q26 = persistent_empty((E_l, H_l // 64, bpr_I, 1664), torch.uint8, device)
+                    w2_scales = persistent_empty((E_l, H_l // 64, bpr_I, 32), torch.int32, device)
+                    op_repack_b4_w2_into(w2_tmp, w2_q26, w2_scales, 1)
+                    del w2_tmp
+                    w13, w2 = None, None
+                else:
+                    w13 = _persist(f_exp.get_tensor(f"{prefix}.w13_weight"), device, torch.uint8)
+                    w2 = _persist(f_exp.get_tensor(f"{prefix}.w2_weight"), device, torch.uint8)
+                    w13_q26 = w13_scales = w2_q26 = w2_scales = None
                 s_in = _persist(f_exp.get_tensor(f"{prefix}.fwht128_signs_in"), device, torch.float32)
                 s_dn = _persist(f_exp.get_tensor(f"{prefix}.fwht128_signs_down"), device, torch.float32)
             _drop_page_cache(shard_path)
@@ -564,6 +613,10 @@ class Inkling2MiniWeights:
                 **layer_frozen[l],
                 w13_weight=w13,
                 w2_weight=w2,
+                w13_q26=w13_q26,
+                w13_scales=w13_scales,
+                w2_q26=w2_q26,
+                w2_scales=w2_scales,
                 fwht128_signs_in=s_in,
                 fwht128_signs_down=s_dn,
             ))
@@ -579,4 +632,5 @@ class Inkling2MiniWeights:
             layers=tuple(layers),
             dspark=dspark_weights,
             vision=vision_weights,
+            moe_b4_m2_imad=int(moe_b4_m2_imad),
         )

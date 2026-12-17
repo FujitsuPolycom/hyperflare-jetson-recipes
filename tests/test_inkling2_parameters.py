@@ -50,6 +50,21 @@ def test_inkling2_parameters_no_vision_and_language_model_only():
         _resolve_cli(["--no-vision", "--image-concurrency", "1"])
 
 
+def test_inkling2_parameters_moe_layout_and_imad_validation():
+    assert _resolve_cli([]).moe_weight_layout is None
+    assert _resolve_cli(["--moe-weight-layout", "b0"]).moe_weight_layout == "b0"
+    assert _resolve_cli(["--moe-weight-layout", "b4b_10"]).moe_weight_layout == "b4b_10"
+    assert _resolve_cli(["--moe-b4-m2-imad", "0"]).moe_b4_m2_imad == 0
+    assert _resolve_cli(["--moe-b4-m2-imad", "100"]).moe_b4_m2_imad == 100
+
+    with pytest.raises(UsageError, match="--moe-weight-layout"):
+        _resolve_cli(["--moe-weight-layout", "typo"])
+    with pytest.raises(UsageError, match="--moe-weight-layout"):
+        _resolve_cli(["--moe-weight-layout", "b4b10"])
+    with pytest.raises(UsageError, match="--moe-b4-m2-imad"):
+        _resolve_cli(["--moe-b4-m2-imad", "50"])
+
+
 def test_inkling2_contract_prepare_vision_false_omits_vision_and_rejects_image_token():
     cfg = Inkling2MiniConfig(
         name="Inkling-2-Mini",

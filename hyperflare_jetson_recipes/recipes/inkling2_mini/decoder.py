@@ -47,7 +47,13 @@ from .weights import GateControllerWeights, Inkling2MiniLayerWeights, Inkling2Mi
 class _PreparedPhysicalLayer:
     """Reusable SM87 operators for one physical layer (shared across loop passes)."""
 
-    def __init__(self, lw: Inkling2MiniLayerWeights, cfg: Inkling2MiniConfig, ws: PTQ1Workspace):
+    def __init__(
+        self,
+        lw: Inkling2MiniLayerWeights,
+        cfg: Inkling2MiniConfig,
+        ws: PTQ1Workspace,
+        moe_b4_m2_imad: int = 100,
+    ):
         self.w = lw
         self.cfg = cfg
         self.wq_gate = Q4Linear(lw.wq_gate.qs, lw.wq_gate.scales, lw.wq_gate.out_features, lw.wq_gate.in_features, workspace=ws)
@@ -64,8 +70,13 @@ class _PreparedPhysicalLayer:
             signs_down=lw.fwht128_signs_down,
             gate_softcap=cfg.mlp_gate_softcap,
             up_softcap=cfg.mlp_up_softcap,
-            decode_w13_mode=0,
-            decode_w2_mode=3,
+            decode_w13_mode=7,
+            decode_w2_mode=13,
+            w13_q26=lw.w13_q26,
+            w13_scales=lw.w13_scales,
+            w2_q26=lw.w2_q26,
+            w2_scales=lw.w2_scales,
+            moe_b4_m2_imad=moe_b4_m2_imad,
         )
 
 
@@ -99,7 +110,7 @@ class PreparedInkling2MiniDecoder:
         self.last_auxiliary: torch.Tensor | None = None
         self.vision_state = vision_state
 
-        self.physical_layers = tuple(_PreparedPhysicalLayer(lw, weights.config, ptq1_ws) for lw in weights.layers)
+        self.physical_layers = tuple(_PreparedPhysicalLayer(lw, weights.config, ptq1_ws, moe_b4_m2_imad=weights.moe_b4_m2_imad) for lw in weights.layers)
         self.lm_head = Q4Linear(
             weights.unembed.qs,
             weights.unembed.scales,
