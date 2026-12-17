@@ -101,9 +101,10 @@ def op_fused_add_rmsnorm_bf16(
 
 @torch.library.custom_op("bonsai::fused_add_rrms_bf16", mutates_args=("hidden", "rrms_out"))
 def op_fused_add_rrms_bf16(
-    hidden: torch.Tensor, delta: torch.Tensor | None, rrms_out: torch.Tensor, eps: float
+    hidden: torch.Tensor, delta: torch.Tensor | None, rrms_out: torch.Tensor, eps: float,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _ptq1_ext().fused_add_rrms_bf16(hidden, delta, rrms_out, eps)
+    _ptq1_ext().fused_add_rrms_bf16(hidden, delta, rrms_out, eps, d_active_m)
 
 
 @torch.library.custom_op("bonsai::fused_norm_fwht_q8_bf16", mutates_args=("out_q8",))

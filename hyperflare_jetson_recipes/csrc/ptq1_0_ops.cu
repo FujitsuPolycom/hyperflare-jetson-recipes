@@ -3868,10 +3868,12 @@ __global__ void fused_add_rrms_bf16_kernel(
     const __nv_bfloat16 * __restrict__ delta,
     float * __restrict__ rrms_out,
     const int K,
-    const float eps
+    const float eps,
+    const int32_t * __restrict__ d_active_m = nullptr
 ) {
     constexpr int WARPS = BLK >> 5;
     const int tok = blockIdx.x;
+    if (d_active_m != nullptr && tok >= __ldg(d_active_m)) return;
     const int tid = threadIdx.x;
     uint4 * h_v = reinterpret_cast<uint4 *>(hidden + (int64_t)tok * K);
     const uint4 * d_v = HAS_RESIDUAL ? reinterpret_cast<const uint4 *>(delta + (int64_t)tok * K) : nullptr;
@@ -5170,25 +5172,31 @@ void fused_add_rrms_bf16(
     torch::Tensor hidden,
     c10::optional<torch::Tensor> delta,
     torch::Tensor rrms_out,
-    double eps
+    double eps,
+    c10::optional<torch::Tensor> d_active_m = c10::nullopt
 ) {
     const int M = (int)hidden.size(0);
     const int K = (int)hidden.size(1);
+    const int32_t * active_ptr = nullptr;
+    if (d_active_m.has_value() && d_active_m->defined()) {
+        TORCH_CHECK(d_active_m->is_cuda() && d_active_m->dtype() == torch::kInt32 && d_active_m->numel() >= 1);
+        active_ptr = d_active_m->data_ptr<int32_t>();
+    }
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     __nv_bfloat16 * h_ptr = reinterpret_cast<__nv_bfloat16 *>(hidden.data_ptr());
     float * r_ptr = rrms_out.data_ptr<float>();
     if (delta.has_value() && delta.value().defined()) {
         const __nv_bfloat16 * d_ptr = reinterpret_cast<const __nv_bfloat16 *>(delta.value().data_ptr());
         if (K == 5120) {
-            fused_add_rrms_bf16_kernel<true, 640><<<M, 640, 0, stream>>>(h_ptr, d_ptr, r_ptr, K, (float)eps);
+            fused_add_rrms_bf16_kernel<true, 640><<<M, 640, 0, stream>>>(h_ptr, d_ptr, r_ptr, K, (float)eps, active_ptr);
         } else {
-            fused_add_rrms_bf16_kernel<true, 256><<<M, 256, 0, stream>>>(h_ptr, d_ptr, r_ptr, K, (float)eps);
+            fused_add_rrms_bf16_kernel<true, 256><<<M, 256, 0, stream>>>(h_ptr, d_ptr, r_ptr, K, (float)eps, active_ptr);
         }
     } else {
         if (K == 5120) {
-            fused_add_rrms_bf16_kernel<false, 640><<<M, 640, 0, stream>>>(h_ptr, nullptr, r_ptr, K, (float)eps);
+            fused_add_rrms_bf16_kernel<false, 640><<<M, 640, 0, stream>>>(h_ptr, nullptr, r_ptr, K, (float)eps, active_ptr);
         } else {
-            fused_add_rrms_bf16_kernel<false, 256><<<M, 256, 0, stream>>>(h_ptr, nullptr, r_ptr, K, (float)eps);
+            fused_add_rrms_bf16_kernel<false, 256><<<M, 256, 0, stream>>>(h_ptr, nullptr, r_ptr, K, (float)eps, active_ptr);
         }
     }
 }
@@ -5389,7 +5397,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ptq2_dequant_bf16", &ptq2_dequant_bf16, "Aligned 2-bit PTQ2 dequant -> BF16");
     m.def("fused_fwht_1024_q8_pt_bf16", &fused_fwht_1024_q8_pt_bf16, "Fused FWHT-1024 + planar Q8_1 quantization");
     m.def("fused_add_rmsnorm_bf16", &fused_add_rmsnorm_bf16, "Fused residual add + RMSNorm -> BF16");
-    m.def("fused_add_rrms_bf16", &fused_add_rrms_bf16, "Fused residual add + RRMS only (skips BF16 normed write)");
+    m.def("fused_add_rrms_bf16", &fused_add_rrms_bf16, "Fused residual add + RRMS only (skips BF16 normed write)",
+          py::arg("hidden"), py::arg("delta"), py::arg("rrms_out"), py::arg("eps"), py::arg("d_active_m") = c10::nullopt);
     m.def("fused_norm_fwht_q8_bf16", &fused_norm_fwht_q8_bf16, "Fused RMSNorm + FWHT-1024 + Q8_1_PT");
     m.def("fused_gdn_norm_gate_perm_bf16", &fused_gdn_norm_gate_perm_bf16, "Fused GDN gated RMSNorm + grouped head permute");
     m.def("fused_gdn_norm_gate_perm_fwht_q8", &fused_gdn_norm_gate_perm_fwht_q8, "Fused GDN norm+gate+perm+FWHT-1024+Q8_1_PT");

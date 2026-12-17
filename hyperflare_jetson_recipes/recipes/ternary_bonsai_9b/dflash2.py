@@ -128,7 +128,8 @@ class PreparedDFlash2Context:
         cos_buf = (ang.cos() * self.mscale).contiguous()
         sin_buf = (ang.sin() * self.mscale).contiguous()
 
-        proj = self.fc(auxiliary)
+        d_active_m = metadata.live_counts[:1].to(torch.int32).contiguous() if self.tokens >= 256 else None
+        proj = self.fc(auxiliary, d_active_m=d_active_m)
         proj_norm = fused_add_rmsnorm(
             proj,
             None,
@@ -136,7 +137,7 @@ class PreparedDFlash2Context:
             torch.empty_like(proj),
             df_cfg.rms_norm_eps,
         )
-        kv_all = self.context_kv(proj_norm)
+        kv_all = self.context_kv(proj_norm, d_active_m=d_active_m)
         op_fused_dflash_context_kv_write_packed_k4v8(
             kv_all,
             df.context_k_norms,
@@ -215,6 +216,7 @@ class PreparedDFlash2Draft:
                 causal=False,
                 window_left=max(0, df_cfg.sliding_window - 1 - block_size),
                 sm_scale=1.0 / math.sqrt(df_cfg.head_dim),
+                disable_split_kv=True,
             )
             if self.has_swa
             else None
