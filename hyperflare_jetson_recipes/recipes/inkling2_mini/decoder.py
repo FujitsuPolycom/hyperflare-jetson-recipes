@@ -102,6 +102,7 @@ class PreparedInkling2MiniDecoder:
         num_decode_splits: int = 8,
         capture_target_layers: tuple[int, ...] = (),
         vision_state=None,
+        enable_verify_active_m: bool = False,
     ):
         self.weights = weights
         self.config = weights.config
@@ -116,6 +117,7 @@ class PreparedInkling2MiniDecoder:
         self._tap_index = {int(v): idx for idx, v in enumerate(self.capture_target_layers)}
         self.last_auxiliary: torch.Tensor | None = None
         self.vision_state = vision_state
+        self.enable_verify_active_m = bool(enable_verify_active_m)
 
         self.physical_layers = tuple(_PreparedPhysicalLayer(lw, weights.config, ptq1_ws, moe_b4_m2_imad=weights.moe_b4_m2_imad) for lw in weights.layers)
         self.lm_head = Q4Linear(
@@ -240,8 +242,12 @@ class PreparedInkling2MiniDecoder:
         req_i32 = m.requests.to(torch.int32).contiguous()
         positions_i64 = m.positions.to(torch.int64).contiguous()
         page_table_i32 = m.page_table.to(torch.int32).contiguous()
-        # v3.5 Rank 2B: active-row early exit inside static B==1 prefill graph (+0 B VRAM, 0 KV pages lost)
-        d_active_m = m.live_counts[:1].to(torch.int32).contiguous() if (is_prefill and B == 1) else None
+        # v3.5 Rank 2B: active-row early exit inside static B==1 prefill (and TailSkip verify) graph
+        d_active_m = (
+            m.live_counts[:1].to(torch.int32).contiguous()
+            if ((is_prefill or (is_verify and self.enable_verify_active_m)) and B == 1)
+            else None
+        )
 
         # Token embeddings (Q4_0) -> embed_norm -> zero out padding tokens (pos < 0)
         embedded = q4_0_embedding(
@@ -523,6 +529,8 @@ class PreparedInkling2MiniDecoder:
         del partial_o, partial_ml
         # Final AttnRes output mix + final RMSNorm -> gather sampled positions -> softcapped FP32 logits
         normalized = residual_mix([*blocks, partial], w.output_query, norms=[w.final_norm], eps=eps, d_active_m=d_active_m)[0]
+        if is_verify and self.enable_verify_active_m and d_active_m is not None:
+            normalized = torch.where((positions_i64 >= 0)[:, None], normalized, 0)
         del blocks, partial
         final_tap_idx = self._tap_index.get(len(cfg.visits))
         if final_tap_idx is not None:

@@ -532,6 +532,10 @@ def bf16_router_topk8(
         op_topk8_router(logits.contiguous(), bias.contiguous(), ids, wts, float(route_scale), d_active_m)
         return ids, wts
     op_bf16_router_topk8(x.contiguous(), weight.contiguous(), bias.contiguous(), ids, wts, float(route_scale))
+    if d_active_m is not None:
+        active_mask = torch.arange(T, device=x.device, dtype=torch.int32)[:, None] < d_active_m[:1]
+        ids = torch.where(active_mask, ids, -1)
+        wts = torch.where(active_mask, wts, 0.0)
     return ids, wts
 
 

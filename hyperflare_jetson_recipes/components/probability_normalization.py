@@ -11,9 +11,13 @@ _BLOCK = 4096
 
 
 @triton.jit
-def _maxima(Probabilities, Params, Maxima, V: tl.constexpr, WIDTH: tl.constexpr,
-            PARAM_STRIDE: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr):
+def _maxima(Probabilities, Params, Maxima, ActiveM, V: tl.constexpr, WIDTH: tl.constexpr,
+            PARAM_STRIDE: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr,
+            HAS_ACTIVE_M: tl.constexpr = False, COL_OFFSET: tl.constexpr = 0):
     row, block = tl.program_id(0), tl.program_id(1)
+    if HAS_ACTIVE_M:
+        if (row % WIDTH) + COL_OFFSET >= tl.load(ActiveM):
+            return
     token = block * BLOCK + tl.arange(0, BLOCK)
     minimum = tl.load(Params + (row // WIDTH) * PARAM_STRIDE + 2)
     maximum = tl.full((), 0., tl.float32)
@@ -24,11 +28,15 @@ def _maxima(Probabilities, Params, Maxima, V: tl.constexpr, WIDTH: tl.constexpr,
 
 
 @triton.jit
-def _filter(Probabilities, Params, Maxima, Masses, Output,
+def _filter(Probabilities, Params, Maxima, Masses, Output, ActiveM,
             V: tl.constexpr, WIDTH: tl.constexpr, PARAM_STRIDE: tl.constexpr,
             BLOCKS: tl.constexpr, REDUCE: tl.constexpr, BLOCK: tl.constexpr,
-            IN_PLACE: tl.constexpr):
+            IN_PLACE: tl.constexpr, HAS_ACTIVE_M: tl.constexpr = False,
+            COL_OFFSET: tl.constexpr = 0):
     row, block = tl.program_id(0), tl.program_id(1)
+    if HAS_ACTIVE_M:
+        if (row % WIDTH) + COL_OFFSET >= tl.load(ActiveM):
+            return
     part = tl.arange(0, REDUCE)
     minimum = tl.load(Params + (row // WIDTH) * PARAM_STRIDE + 2)
     token = block * BLOCK + tl.arange(0, BLOCK)
@@ -51,8 +59,14 @@ def _filter(Probabilities, Params, Maxima, Masses, Output,
 
 
 @triton.jit
-def _totals(Masses, Totals, Valid, BLOCKS: tl.constexpr, REDUCE: tl.constexpr):
+def _totals(Masses, Totals, Valid, ActiveM, WIDTH: tl.constexpr, BLOCKS: tl.constexpr,
+            REDUCE: tl.constexpr, HAS_ACTIVE_M: tl.constexpr = False,
+            COL_OFFSET: tl.constexpr = 0):
     row = tl.program_id(0)
+    if HAS_ACTIVE_M:
+        if (row % WIDTH) + COL_OFFSET >= tl.load(ActiveM):
+            tl.store(Valid + row, False)
+            return
     part = tl.arange(0, REDUCE)
     mass = tl.sum(tl.load(Masses + row * BLOCKS + part, part < BLOCKS, other=0.), 0)
     valid = (tl.load(Valid + row) != 0) & (mass > 0) & (mass == mass) & (mass < float("inf"))
@@ -61,8 +75,13 @@ def _totals(Masses, Totals, Valid, BLOCKS: tl.constexpr, REDUCE: tl.constexpr):
 
 
 @triton.jit
-def _apply(Output, Valid, Totals, V: tl.constexpr, BLOCK: tl.constexpr):
+def _apply(Output, Valid, Totals, ActiveM, V: tl.constexpr, WIDTH: tl.constexpr,
+           BLOCK: tl.constexpr, HAS_ACTIVE_M: tl.constexpr = False,
+           COL_OFFSET: tl.constexpr = 0):
     row, block = tl.program_id(0), tl.program_id(1)
+    if HAS_ACTIVE_M:
+        if (row % WIDTH) + COL_OFFSET >= tl.load(ActiveM):
+            return
     token = block * BLOCK + tl.arange(0, BLOCK)
     valid = tl.load(Valid + row) != 0
     value = tl.load(Output + row * V + token, token < V, other=0.)
@@ -91,7 +110,7 @@ class PreparedProbabilityNormalization:
     def __call__(self, probabilities, params):
         return self.run(probabilities, params, self.output, self.valid)
 
-    def run(self, probabilities, params, output, valid):
+    def run(self, probabilities, params, output, valid, *, d_active_m=None, col_offset=0):
         batch_cur, width_cur, _ = probabilities.shape
         rows_cur = batch_cur * width_cur
         maxima, masses, totals = self.maxima, self.masses, self.totals
@@ -101,16 +120,22 @@ class PreparedProbabilityNormalization:
             totals = torch.empty((rows_cur,), dtype=torch.float32, device=probabilities.device)
         grid = (rows_cur, self.blocks)
         reduce = triton.next_power_of_2(self.blocks)
+        has_active_m = d_active_m is not None
+        active_m_arg = valid if d_active_m is None else d_active_m
         torch.library.wrap_triton(_maxima)[grid](
-            probabilities, params, maxima, self.vocabulary, width_cur,
-            params.stride(0), self.blocks, _BLOCK)
+            probabilities, params, maxima, active_m_arg, self.vocabulary, width_cur,
+            params.stride(0), self.blocks, _BLOCK,
+            HAS_ACTIVE_M=has_active_m, COL_OFFSET=col_offset)
         torch.library.wrap_triton(_filter)[grid](
-            probabilities, params, maxima, masses, output,
+            probabilities, params, maxima, masses, output, active_m_arg,
             self.vocabulary, width_cur, params.stride(0), self.blocks, reduce, _BLOCK,
             probabilities is output,
+            HAS_ACTIVE_M=has_active_m, COL_OFFSET=col_offset,
             enable_fp_fusion=False)
         torch.library.wrap_triton(_totals)[(rows_cur,)](
-            masses, totals, valid, self.blocks, reduce)
+            masses, totals, valid, active_m_arg, width_cur, self.blocks, reduce,
+            HAS_ACTIVE_M=has_active_m, COL_OFFSET=col_offset)
         torch.library.wrap_triton(_apply)[grid](
-            output, valid, totals, self.vocabulary, _BLOCK)
+            output, valid, totals, active_m_arg, self.vocabulary, width_cur, _BLOCK,
+            HAS_ACTIVE_M=has_active_m, COL_OFFSET=col_offset)
         return output

@@ -143,3 +143,239 @@ def test_inkling2_contract_prepare_vision_false_omits_vision_and_rejects_image_t
     assert prepared_vis["vision"]["feature_slots"] == 1
     assert prepared_vis["vision"]["max_images"] > 0
     assert IMAGE_TOKEN_ID not in prepared_vis["frontend"].get("rejected_tokens", [])
+
+
+def test_derive_tailskip_cutoff_thresholds_clamps_and_guards():
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.bootstrap import derive_tailskip_cutoff
+
+    # Invalid / non-finite / non-positive guards -> AUTO-OFF (None).
+    assert derive_tailskip_cutoff(0.0, 20.0, 6) is None
+    assert derive_tailskip_cutoff(-5.0, 20.0, 6) is None
+    assert derive_tailskip_cutoff(10.0, 0.0, 6) is None
+    assert derive_tailskip_cutoff(float("nan"), 20.0, 6) is None
+    assert derive_tailskip_cutoff(10.0, float("inf"), 6) is None
+    assert derive_tailskip_cutoff(10.0, 20.0, 0) is None
+    assert derive_tailskip_cutoff(10.0, 20.0, -2) is None
+    assert derive_tailskip_cutoff(10.0, 20.0, True) is None  # type: ignore[arg-type]
+
+    # Flat-slope hardware (<1.15x) or tiny delta_t (<0.40ms/tok) -> AUTO-OFF.
+    assert derive_tailskip_cutoff(20.0, 22.0, 6) is None  # 1.10x, 0.333ms/tok
+    assert derive_tailskip_cutoff(1.0, 1.5, 6) is None    # 1.50x, but delta_t=0.083ms < 0.40ms
+    assert derive_tailskip_cutoff(100.0, 114.0, 6) is None  # 1.14x < 1.15x
+
+    # GB10/Orin-like 1.59x slope (L=2->8, steps=6):
+    # t_floor=27.0, t_full=42.93 -> delta_t=2.655, t_typ=34.965 -> 2*delta_t/t_typ = 0.1519.
+    cutoff_mid = derive_tailskip_cutoff(27.0, 42.93, steps=6)
+    assert cutoff_mid == 0.1519
+
+    # Lower clamp (0.08): slope=1.20x, steps=6 -> delta_t/t_typ = 0.20/(6*1.10) = 0.0303 -> 2x = 0.0606 -> clamped to 0.08.
+    assert derive_tailskip_cutoff(20.0, 24.0, 6) == 0.08
+
+    # Upper clamp (0.22): steep Orin Nano MoE slope (e.g. 2.5x over 6 steps) -> clamped to 0.22.
+    assert derive_tailskip_cutoff(20.0, 50.0, 6) == 0.22
+
+
+def test_inkling2_parameters_tailskip_cli_validation():
+    default = _resolve_cli([])
+    assert default.tailskip == "off"
+    assert default.tailskip_min_survival is None
+    assert default.tailskip_min_l == 2
+
+    auto_cfg = _resolve_cli(["--tailskip", "auto"])
+    assert auto_cfg.tailskip == "auto"
+    assert auto_cfg.tailskip_min_survival is None
+    assert auto_cfg.tailskip_min_l == 2
+
+    on_cfg = _resolve_cli(["--tailskip", "on", "--tailskip-min-survival", "0.18", "--tailskip-min-l", "3"])
+    assert on_cfg.tailskip == "on"
+    assert on_cfg.tailskip_min_survival == pytest.approx(0.18)
+    assert on_cfg.tailskip_min_l == 3
+
+    # --tailskip-min-survival rejected unless --tailskip on.
+    with pytest.raises(UsageError, match="--tailskip on"):
+        _resolve_cli(["--tailskip-min-survival", "0.15"])
+    with pytest.raises(UsageError, match="--tailskip on"):
+        _resolve_cli(["--tailskip", "auto", "--tailskip-min-survival", "0.15"])
+
+    # Out-of-range / non-finite min_survival rejected.
+    with pytest.raises(UsageError):
+        _resolve_cli(["--tailskip", "on", "--tailskip-min-survival", "0.0"])
+    with pytest.raises(UsageError):
+        _resolve_cli(["--tailskip", "on", "--tailskip-min-survival", "nan"])
+
+    # --tailskip-min-l < 1 rejected.
+    with pytest.raises(UsageError):
+        _resolve_cli(["--tailskip", "auto", "--tailskip-min-l", "0"])
+
+    # Rejected when DSpark speculation is disabled (--mtp-draft-tokens 0).
+    with pytest.raises(UsageError):
+        _resolve_cli(["--mtp-draft-tokens", "0", "--tailskip", "auto"])
+    with pytest.raises(UsageError):
+        _resolve_cli(["--mtp-draft-tokens", "0", "--tailskip", "on"])
+
+
+def test_compute_tailskip_effective_limits():
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.dspark import compute_tailskip_effective_limits
+
+    # Row 0: high-confidence streak -> keeps full w=8.
+    # Row 1: sharp entropy spike at step 0 -> cuts at min_l=2.
+    # Row 2: gradual decay (0.8, 0.7 -> 0.56 >= 0.15; *0.2 -> 0.112 < 0.15) -> eff_limit=3.
+    # Row 3: NaN at step 1 -> cuts at step 1 (eff_limit=2).
+    conf = torch.tensor(
+        [
+            [0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95],
+            [0.05, 0.05, 0.99, 0.99, 0.99, 0.99, 0.99],
+            [0.80, 0.70, 0.20, 0.99, 0.99, 0.99, 0.99],
+            [0.90, float("nan"), 0.99, 0.99, 0.99, 0.99, 0.99],
+        ],
+        dtype=torch.float32,
+    )
+    limits = torch.tensor([8, 8, 8, 8], dtype=torch.int32)
+    active = torch.tensor([True, True, True, True], dtype=torch.bool)
+    eff = compute_tailskip_effective_limits(conf, limits, active, min_survival_cutoff=0.15, min_l=2)
+    assert eff.dtype == torch.int32
+    assert eff.tolist() == [8, 2, 3, 2]
+
+    # min_l=1 allows cutting all the way down to 1 on low confidence or NaN/out-of-range.
+    conf_bad = torch.tensor(
+        [
+            [0.10, 0.99, 0.99],
+            [float("nan"), 0.99, 0.99],
+            [-0.5, 0.99, 0.99],
+            [1.5, 0.99, 0.99],
+        ],
+        dtype=torch.float32,
+    )
+    eff_min1 = compute_tailskip_effective_limits(
+        conf_bad,
+        torch.tensor([4, 4, 4, 4], dtype=torch.int32),
+        torch.tensor([True, True, True, True], dtype=torch.bool),
+        min_survival_cutoff=0.15,
+        min_l=1,
+    )
+    assert eff_min1.tolist() == [1, 1, 1, 1]
+
+    # eff_limit <= limits invariant and inactive-lane passthrough.
+    eff_capped = compute_tailskip_effective_limits(
+        torch.full((3, 7), 0.95, dtype=torch.float32),
+        torch.tensor([1, 3, 6], dtype=torch.int32),
+        torch.tensor([True, True, False], dtype=torch.bool),
+        min_survival_cutoff=0.15,
+        min_l=2,
+    )
+    assert eff_capped.tolist() == [1, 3, 6]
+
+
+def test_format_tailskip_proposal_confidence_sentinels():
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.dspark import format_tailskip_proposal_confidence
+
+    pub = format_tailskip_proposal_confidence(
+        torch.tensor(
+            [
+                [0.8, 0.3, 0.2, 0.9, 0.9],
+                [0.9, 0.9, 0.9, 0.9, 0.9],
+                [float("nan"), 1.5, -0.2, 0.5, 0.5],
+            ],
+            dtype=torch.float32,
+        ),
+        torch.tensor([3, 2, 2], dtype=torch.int32),
+        torch.tensor([5, 6, 4], dtype=torch.int32),
+        torch.tensor([True, False, True], dtype=torch.bool),
+    )
+    assert pub.dtype == torch.float32
+    # Row 0: active, eff=3 (offered d=0,1), limit=5 (cut d=2,3 -> -1.0; d=4 beyond limit -> 0.0)
+    assert pub[0].tolist() == pytest.approx([0.8, 0.3, -1.0, -1.0, 0.0])
+    # Row 1: inactive -> all 0.0 (never -1.0)
+    assert pub[1].tolist() == [0.0, 0.0, 0.0, 0.0, 0.0]
+    # Row 2: active, eff=2 (offered d=0 NaN->0.0), limit=4 (cut d=1,2 -> -1.0; d=3,4 beyond limit -> 0.0)
+    assert pub[2].tolist() == pytest.approx([0.0, -1.0, -1.0, 0.0, 0.0])
+
+
+def test_tailskip_online_step_early_exit_sequence_and_sentinels():
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.dspark import (
+        compute_tailskip_effective_limits,
+        format_tailskip_proposal_confidence,
+        tailskip_online_step,
+    )
+
+    # Single-lane B=1 scenarios covering:
+    # 1) Immediate low-confidence spike at step 0 (c0=0.05 < 0.17, min_l=2):
+    #    step 0 runs (d_keep=1 -> econ_len=2), then lookahead IMMEDIATELY closes open_lane
+    #    so step 1..6 ALL early-exit (d_keep=0)!
+    # 2) Gradual decay (0.80, 0.70 -> 0.56 >= 0.17; *0.20 = 0.112 < 0.17 -> eff_limit=3):
+    #    steps 0, 1, 2 run (d_keep=1), steps 3..6 early-exit (d_keep=0).
+    # 3) Exact equality boundary (0.50 * 0.34 == 0.17 >= 0.17, *1.0 == 0.17 -> keeps going).
+    # 4) All-high streak -> all 7 steps run (d_keep=1), eff_limit=8.
+    cases = [
+        ([0.05, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99], 8, 2, 0.17, [1, 0, 0, 0, 0, 0, 0], 2),
+        ([0.80, 0.70, 0.20, 0.99, 0.99, 0.99, 0.99], 8, 2, 0.17, [1, 1, 1, 0, 0, 0, 0], 3),
+        ([0.50, 0.34, 1.00, 0.10, 0.99, 0.99, 0.99], 8, 2, 0.17, [1, 1, 1, 1, 0, 0, 0], 4),
+        ([0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95], 8, 2, 0.17, [1, 1, 1, 1, 1, 1, 1], 8),
+        ([0.05, 0.05, 0.99, 0.99, 0.99, 0.99, 0.99], 8, 3, 0.17, [1, 1, 0, 0, 0, 0, 0], 3),
+        ([0.10, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99], 8, 1, 0.17, [1, 0, 0, 0, 0, 0, 0], 1),
+        ([0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95], 1, 2, 0.17, [0, 0, 0, 0, 0, 0, 0], 1),
+        ([0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95], 4, 2, 0.17, [1, 1, 1, 0, 0, 0, 0], 4),
+    ]
+    for probs_list, lim, min_l, cutoff, exp_keeps, exp_eff in cases:
+        conf_full = torch.tensor([probs_list], dtype=torch.float32)
+        limits = torch.tensor([lim], dtype=torch.int32)
+        active = torch.tensor([True], dtype=torch.bool)
+        limits_i64 = limits.to(torch.int64)
+
+        s_prob = torch.ones((1,), dtype=torch.float64)
+        open_lane = active.clone()
+        econ_len = torch.ones((1,), dtype=torch.int64)
+        online_conf = torch.zeros((1, 7), dtype=torch.float32)
+        valid_draft = torch.zeros((1, 7), dtype=torch.bool)
+        keeps = []
+        for i in range(7):
+            can_try = open_lane & ((i + 2) <= limits_i64)
+            d_keep = int(can_try.any().item())
+            keeps.append(d_keep)
+            # Simulate skipped steps never producing valid probability (poisoned NaN if read)
+            c_i = torch.where(can_try, conf_full[:, i], torch.tensor([0.0]))
+            online_conf[:, i] = c_i
+            s_prob, open_lane, econ_len = tailskip_online_step(
+                c_i, s_prob, open_lane, econ_len, can_try,
+                step_index=i, min_survival_cutoff=cutoff, min_l=min_l,
+            )
+            valid_draft[:, i] = can_try & (i < limits - 1)
+
+        eff_online = torch.where(active, torch.minimum(limits_i64, econ_len), limits_i64).to(torch.int32)
+        eff_offline = compute_tailskip_effective_limits(conf_full, limits, active, min_survival_cutoff=cutoff, min_l=min_l)
+        assert keeps == exp_keeps
+        assert eff_online.item() == exp_eff
+        assert eff_online.tolist() == eff_offline.tolist()
+
+        # Verify valid_draft masked to eff_limit - 1 and exact -1.0 sentinels on skipped suffix steps
+        cols = torch.arange(7)[None, :]
+        valid_masked = valid_draft & (cols < (eff_online[:, None] - 1))
+        assert valid_masked[0].tolist() == [i < exp_eff - 1 for i in range(7)]
+        pub = format_tailskip_proposal_confidence(online_conf, eff_online, limits, active)[0]
+        for i in range(7):
+            if i < exp_eff - 1:
+                assert pub[i].item() == pytest.approx(probs_list[i])
+            elif i < lim - 1:
+                assert pub[i].item() == -1.0
+            else:
+                assert pub[i].item() == 0.0
+
+
+def test_bonsai_and_default_early_exit_invariance():
+    import inspect
+    from hyperflare_jetson_recipes.components.draft_sampling import (
+        PreparedDraftDistribution,
+        PreparedDraftProposal,
+    )
+    from hyperflare_jetson_recipes.components.pq2_q8_linear import op_q4_0_folded_head_add_softcap_fp32
+    from hyperflare_jetson_recipes.components.probability_normalization import PreparedProbabilityNormalization
+    from hyperflare_jetson_recipes.components.speculation import PreparedSpeculativeDistributions
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.dspark import PreparedDSparkRound
+
+    assert inspect.signature(op_q4_0_folded_head_add_softcap_fp32._init_fn).parameters["d_keep"].default is None
+    assert inspect.signature(PreparedDraftProposal.__init__).parameters["keep_flag"].default is None
+    assert inspect.signature(PreparedDraftDistribution.__init__).parameters["keep_flag"].default is None
+    assert inspect.signature(PreparedDraftDistribution.run).parameters["d_keep"].default is None
+    assert inspect.signature(PreparedSpeculativeDistributions.run).parameters["d_active_m"].default is None
+    assert inspect.signature(PreparedProbabilityNormalization.run).parameters["d_active_m"].default is None
+    assert inspect.signature(PreparedDSparkRound.__init__).parameters["support_tailskip_early_exit"].default is False
