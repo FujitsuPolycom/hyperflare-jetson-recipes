@@ -31,8 +31,36 @@ _KV_MODE_BY_NAME = {
 }
 
 
+
+def _try_load_prebuilt_ext(name: str):
+    import importlib.machinery
+    import importlib.util
+    import os
+    import sys
+
+    ext_dir = os.environ.get("HYPERFLARE_PREBUILT_EXT_DIR", "").strip()
+    if not ext_dir:
+        return None
+    d = Path(ext_dir)
+    if not d.is_dir():
+        return None
+    for suffix in importlib.machinery.EXTENSION_SUFFIXES + [".so", ".py"]:
+        cand = d / f"{name}{suffix}"
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location(name, str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
 @lru_cache(maxsize=1)
 def _fa2_sm87_ext():
+    prebuilt = _try_load_prebuilt_ext("hyperflare_fa2_sm87_cuda")
+    if prebuilt is not None:
+        return prebuilt
     csrc_dir = Path(__file__).resolve().parents[1] / "csrc" / "fa2_sm87"
     return load_cpp_extension(
         name="hyperflare_fa2_sm87_cuda",

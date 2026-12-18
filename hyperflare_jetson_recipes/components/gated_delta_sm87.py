@@ -618,6 +618,7 @@ def gdn_forward(
     out_flat: torch.Tensor | None = None,
     fused_q8_signs: torch.Tensor | None = None,
     return_raw_gdn_out: bool = False,
+    d_active_m: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from hyperflare_jetson_recipes.components.ptq1_0_linear import (
         op_fused_gdn_norm_gate_perm_bf16,
@@ -626,6 +627,7 @@ def gdn_forward(
         op_gdn_conv1d_silu_spec_cuda,
         op_gdn_recurrent_nonspec_cuda,
         op_gdn_recurrent_spec_cuda,
+        op_gdn_wy_prefill_cuda,
         q8_128_bytes,
         q8_pt_bytes,
     )
@@ -635,12 +637,21 @@ def gdn_forward(
             op_gdn_conv1d_silu_nonspec_cuda(qkv_mixed, conv_w, conv_state, conv_out_buf, cu_seqlens_q, state_indices)
         else:
             _op_gdn_conv1d_silu(qkv_mixed, conv_w, conv_state, conv_out_buf, cu_seqlens_q, state_indices)
-        if ssm_state.dtype == torch.bfloat16 and head_k_dim == 128 and head_v_dim == 128 and qkv_mixed.shape[0] <= 8:
-            op_gdn_recurrent_nonspec_cuda(
-                conv_out_buf, alpha, beta, dt_bias, ssm_a, ssm_state, gdn_out_buf,
-                cu_seqlens_q, state_indices, num_k_heads, num_v_heads,
-                1.0 / math.sqrt(head_k_dim), float(eps),
-            )
+        if ssm_state.dtype == torch.bfloat16 and head_k_dim == 128 and head_v_dim == 128:
+            alpha_bf = alpha if alpha.dtype == torch.bfloat16 else alpha.to(torch.bfloat16)
+            beta_bf = beta if beta.dtype == torch.bfloat16 else beta.to(torch.bfloat16)
+            if qkv_mixed.shape[0] <= 8:
+                op_gdn_recurrent_nonspec_cuda(
+                    conv_out_buf, alpha_bf, beta_bf, dt_bias, ssm_a, ssm_state, gdn_out_buf,
+                    cu_seqlens_q, state_indices, num_k_heads, num_v_heads,
+                    1.0 / math.sqrt(head_k_dim), float(eps),
+                )
+            else:
+                op_gdn_wy_prefill_cuda(
+                    conv_out_buf, alpha_bf, beta_bf, dt_bias, ssm_a, ssm_state, gdn_out_buf,
+                    cu_seqlens_q, state_indices, num_k_heads, num_v_heads,
+                    1.0 / math.sqrt(head_k_dim), float(eps), d_active_m,
+                )
         else:
             _op_gdn_recurrent(
                 conv_out_buf, alpha, beta, dt_bias, ssm_a, ssm_state, gdn_out_buf,

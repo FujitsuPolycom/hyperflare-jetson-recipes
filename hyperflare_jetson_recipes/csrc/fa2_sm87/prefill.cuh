@@ -1522,15 +1522,22 @@ cudaError_t launch_paged_fa2(Params params, typename Params::DTypeO* tmp_v, floa
   const int max_mma_kv_smem = (max_smem_per_tb - static_cast<int>(kFixedSmem)) /
                               static_cast<int>(kKVSmemPerMmaKV);
   if (max_mma_kv_smem < 1) return cudaErrorInvalidConfiguration;
-  const uint32_t max_mma_kv = std::min(static_cast<uint32_t>(max_mma_kv_smem), max_mma_kv_reg);
+  // Cap HEAD_DIM=256 to NUM_MMA_KV=1 (CTA_TILE_Q=16) and <=2 (CTA_TILE_Q=64) for STACK:0;
+  // HEAD_DIM=128 remains byte-identical.
+  constexpr uint32_t kMaxMmaKV =
+      (HEAD_DIM == 256u) ? ((CTA_TILE_Q == 16u) ? 1u : 2u) : 8u;
+  uint32_t max_mma_kv = std::min(static_cast<uint32_t>(max_mma_kv_smem), max_mma_kv_reg);
+  if constexpr (HEAD_DIM == 256u) {
+    max_mma_kv = std::min<uint32_t>(max_mma_kv, kMaxMmaKV);
+  }
 
-  constexpr bool kValid8 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 8u,
+  constexpr bool kValid8 = (kMaxMmaKV >= 8u) && !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 8u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid4 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 4u,
+  constexpr bool kValid4 = (kMaxMmaKV >= 4u) && !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 4u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid2 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 2u,
+  constexpr bool kValid2 = (kMaxMmaKV >= 2u) && !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 2u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
   constexpr bool kValid1 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 1u,
