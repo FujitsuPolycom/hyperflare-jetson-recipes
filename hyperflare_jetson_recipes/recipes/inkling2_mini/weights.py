@@ -9,11 +9,13 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import tempfile
 from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
     from .vision import Inkling2VisionWeights
+    from hyperflare_jetson_recipes.components.disk_embed import DiskQ4EmbedCoreData
 
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
@@ -379,10 +381,57 @@ def _persist(t: torch.Tensor, device: torch.device, dtype: torch.dtype | None = 
     return p
 
 
+def _pack_q4_chunked_to_disk(
+    w_cpu_bf16: torch.Tensor,
+    device: torch.device,
+    chunk_rows: int = 8192,
+) -> DiskQ4EmbedCoreData:
+    """Quantize [N, K] BF16 embedding table to Q4_0 in chunks directly into disk backing files."""
+    from hyperflare_jetson_recipes.components.disk_embed import DiskQ4EmbedCoreData, q4_0_embed_row_bytes
+
+    N, K = int(w_cpu_bf16.shape[0]), int(w_cpu_bf16.shape[1])
+    row_qs_bytes, row_sc_bytes = q4_0_embed_row_bytes(K)
+    nb32_per_row = K // 32
+    tmp_root = Path(tempfile.mkdtemp(prefix="flare_inkling2_embed_"))
+    qs_path = tmp_root / "embed_qs.bin"
+    sc_path = tmp_root / "embed_scales.bin"
+    _sync_default_stream_if_needed(device)
+    ext = _inkling2_ext()
+    tmp_qs = torch.empty((chunk_rows * nb32_per_row * 4,), dtype=torch.int32, device=device)
+    tmp_sc = torch.empty((chunk_rows * nb32_per_row,), dtype=torch.float16, device=device)
+    try:
+        with open(qs_path, "wb") as fq, open(sc_path, "wb") as fs:
+            for start in range(0, N, chunk_rows):
+                end = min(start + chunk_rows, N)
+                c = end - start
+                chunk = w_cpu_bf16[start:end].to(device=device, dtype=torch.bfloat16, non_blocking=False).contiguous()
+                cq = tmp_qs[: c * nb32_per_row * 4]
+                cs = tmp_sc[: c * nb32_per_row]
+                ext.quantize_bf16_to_q4_0(chunk, cq, cs)
+                del chunk
+                fq.write(cq.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+                fs.write(cs.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    except Exception:
+        import shutil
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        raise
+    finally:
+        del tmp_qs, tmp_sc
+    return DiskQ4EmbedCoreData(
+        temp_dir=tmp_root,
+        qs_path=qs_path,
+        scales_path=sc_path,
+        vocab_size=N,
+        hidden_size=K,
+        qs_nbytes=N * row_qs_bytes,
+        scales_nbytes=N * row_sc_bytes,
+    )
+
+
 @dataclass
 class Inkling2MiniWeights:
     config: Inkling2MiniConfig
-    embed: Q4Weight
+    embed: Q4Weight | None
     unembed: Q4Weight
     embed_norm: torch.Tensor              # FP32 [H]
     final_norm: torch.Tensor              # FP32 [H]
@@ -392,11 +441,12 @@ class Inkling2MiniWeights:
     dspark: DSparkWeights | None = None
     vision: Inkling2VisionWeights | None = None
     moe_b4_m2_imad: int = 100
+    embed_core_data: DiskQ4EmbedCoreData | None = None
 
     @property
     def allocated_bytes(self) -> int:
         total = (
-            self.embed.nbytes
+            (0 if self.embed is None else self.embed.nbytes)
             + self.unembed.nbytes
             + self.embed_norm.nbytes
             + self.final_norm.nbytes
@@ -439,6 +489,7 @@ class Inkling2MiniWeights:
         load_vision: bool = False,
         moe_layout: str | None = None,
         moe_b4_m2_imad: int = 100,
+        offload_embed_disk: bool = False,
     ) -> Inkling2MiniWeights:
         from safetensors import safe_open
 
@@ -452,10 +503,15 @@ class Inkling2MiniWeights:
 
         dspark_weights: DSparkWeights | None = None
         vision_weights: Inkling2VisionWeights | None = None
+        embed_core_data: DiskQ4EmbedCoreData | None = None
         frozen_path = snapshot / weight_map["model.llm.embed.weight"]
         with safe_open(str(frozen_path), framework="pt", device="cpu") as f_frozen:
             embed_cpu = f_frozen.get_tensor("model.llm.embed.weight")[: cfg.valid_vocabulary]
-            embed = _pack_q4_chunked(embed_cpu, device, "model.llm.embed.weight")
+            if offload_embed_disk:
+                embed = None
+                embed_core_data = _pack_q4_chunked_to_disk(embed_cpu, device)
+            else:
+                embed = _pack_q4_chunked(embed_cpu, device, "model.llm.embed.weight")
             del embed_cpu
 
             unembed_cpu = f_frozen.get_tensor("model.llm.unembed.weight")[: cfg.valid_vocabulary]
@@ -633,4 +689,5 @@ class Inkling2MiniWeights:
             dspark=dspark_weights,
             vision=vision_weights,
             moe_b4_m2_imad=int(moe_b4_m2_imad),
+            embed_core_data=embed_core_data,
         )

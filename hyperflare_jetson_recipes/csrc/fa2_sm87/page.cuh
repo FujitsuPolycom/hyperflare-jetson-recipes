@@ -38,6 +38,7 @@ struct paged_kv_t {
   size_t v_stride_page;
   size_t v_stride_n;
   size_t v_stride_h;
+  size_t row_stride;
 
   DTypeK* k_data;
   DTypeV* v_data;
@@ -55,6 +56,7 @@ struct paged_kv_t {
         v_stride_page(0),
         v_stride_n(0),
         v_stride_h(0),
+        row_stride(0),
         k_data(nullptr),
         v_data(nullptr),
         indices(nullptr),
@@ -65,7 +67,8 @@ struct paged_kv_t {
                                       DTypeK* k_data, DTypeV* v_data, size_t k_stride_page,
                                       size_t k_stride_n, size_t k_stride_h, size_t v_stride_page,
                                       size_t v_stride_n, size_t v_stride_h, IdType* indices,
-                                      IdType* indptr, IdType* last_page_len)
+                                      IdType* indptr, IdType* last_page_len,
+                                      size_t row_stride = 0)
       : page_size(page_size),
         num_heads(num_heads),
         batch_size(batch_size),
@@ -75,6 +78,7 @@ struct paged_kv_t {
         v_stride_page(v_stride_page),
         v_stride_n(v_stride_n),
         v_stride_h(v_stride_h),
+        row_stride(row_stride),
         k_data(k_data),
         v_data(v_data),
         indices(indices),
@@ -94,7 +98,10 @@ struct paged_kv_t {
                                                             IdType last_indptr) const {
     if (page_iter < last_indptr) {
       size_t page_idx = static_cast<size_t>(__ldg(indices + page_iter));
-      return page_idx * k_stride_page + entry_idx * k_stride_n + head_idx * k_stride_h + feat_idx;
+      size_t base_off = (row_stride != 0)
+                            ? ((page_idx >> 16) * row_stride + (page_idx & 0xFFFFu) * k_stride_page)
+                            : (page_idx * k_stride_page);
+      return base_off + entry_idx * k_stride_n + head_idx * k_stride_h + feat_idx;
     }
     return 0;
   }
@@ -104,7 +111,10 @@ struct paged_kv_t {
                                                             IdType last_indptr) const {
     if (page_iter < last_indptr) {
       size_t page_idx = static_cast<size_t>(__ldg(indices + page_iter));
-      return page_idx * v_stride_page + entry_idx * v_stride_n + head_idx * v_stride_h + feat_idx;
+      size_t base_off = (row_stride != 0)
+                            ? ((page_idx >> 16) * row_stride + (page_idx & 0xFFFFu) * v_stride_page)
+                            : (page_idx * v_stride_page);
+      return base_off + entry_idx * v_stride_n + head_idx * v_stride_h + feat_idx;
     }
     return 0;
   }

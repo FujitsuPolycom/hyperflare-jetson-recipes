@@ -168,6 +168,7 @@ struct BatchPrefillPagedParams {
   size_t k_sf_stride_page;
   size_t k_sf_stride_n;
   size_t k_sf_stride_h;
+  size_t k_sf_row_stride;
   IdType* q_indptr;
   DTypeO* o;
   float* lse;
@@ -388,8 +389,8 @@ template <typename KTraits, typename SmemStorage, typename IdType>
 __device__ __forceinline__ void page_produce_k_sf(
     SmemStorage* smem_storage, const uint8_t* sf_ptr, uint32_t packed_page_iter_base,
     uint32_t packed_kv_bound, uint32_t kv_head_idx, size_t sf_stride_page, size_t sf_stride_h,
-    size_t sf_stride_n, const uint_fastdiv& page_size, const IdType* indices, uint32_t kv_idx_base,
-    uint32_t kv_len, uint32_t warp_idx, uint32_t lane_idx) {
+    size_t sf_stride_n, size_t sf_row_stride, const uint_fastdiv& page_size, const IdType* indices,
+    uint32_t kv_idx_base, uint32_t kv_len, uint32_t warp_idx, uint32_t lane_idx) {
   if constexpr (is_4bit_v<typename KTraits::DTypeK>) {
     constexpr uint32_t SF_COLS = KTraits::HEAD_DIM / K4_SF_VEC_SIZE;
     constexpr uint32_t CTA_TILE_KV = KTraits::CTA_TILE_KV;
@@ -413,8 +414,12 @@ __device__ __forceinline__ void page_produce_k_sf(
       page_size.divmod(packed_block_iter, page_iter, entry_idx);
       const size_t page_idx =
           static_cast<size_t>(packed_block_iter < packed_kv_bound ? __ldg(indices + page_iter) : 0);
+      const size_t sf_base_off =
+          (sf_row_stride != 0)
+              ? ((page_idx >> 16) * sf_row_stride + (page_idx & 0xFFFFu) * sf_stride_page)
+              : (page_idx * sf_stride_page);
       const size_t sf_gmem_offset =
-          page_idx * sf_stride_page + entry_idx * sf_stride_n + kv_head_idx * sf_stride_h + sf_smem_col;
+          sf_base_off + entry_idx * sf_stride_n + kv_head_idx * sf_stride_h + sf_smem_col;
       cp_async::pred_load_32b<SharedMemFillMode::kNoFill>(
           reinterpret_cast<uint32_t*>(sf_smem + flat_byte),
           reinterpret_cast<const uint32_t*>(sf_ptr + sf_gmem_offset), in_bounds);
@@ -1103,8 +1108,9 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVC
                                           thr_local_kv_offset_k, chunk_size, warp_idx, lane_idx);
   detail::page_produce_k_sf<KTraits>(&smem_storage, params.maybe_k_cache_sf, packed_page_iter_base,
                                      packed_kv_bound, kv_head_idx, params.k_sf_stride_page,
-                                     params.k_sf_stride_h, params.k_sf_stride_n, paged_kv.page_size,
-                                     paged_kv.indices, 0, chunk_size, warp_idx, lane_idx);
+                                     params.k_sf_stride_h, params.k_sf_stride_n,
+                                     params.k_sf_row_stride, paged_kv.page_size, paged_kv.indices,
+                                     0, chunk_size, warp_idx, lane_idx);
   cp_async::commit_group();
 
   if constexpr (SAME_KV_STRIDES) {
@@ -1172,9 +1178,9 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVC
                                             chunk_size, warp_idx, lane_idx);
     detail::page_produce_k_sf<KTraits>(&smem_storage, params.maybe_k_cache_sf, packed_page_iter_base,
                                        packed_kv_bound, kv_head_idx, params.k_sf_stride_page,
-                                       params.k_sf_stride_h, params.k_sf_stride_n, paged_kv.page_size,
-                                       paged_kv.indices, (iter + 1u) * CTA_TILE_KV, chunk_size,
-                                       warp_idx, lane_idx);
+                                       params.k_sf_stride_h, params.k_sf_stride_n,
+                                       params.k_sf_row_stride, paged_kv.page_size, paged_kv.indices,
+                                       (iter + 1u) * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
     cp_async::commit_group();
     cp_async::wait_group<1>();
     block.sync();

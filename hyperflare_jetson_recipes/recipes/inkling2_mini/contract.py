@@ -22,6 +22,7 @@ def prepare(
     drafting: bool = False,
     vision: bool = False,
     image_slots: int = 1,
+    embedding_tables: tuple[int, ...] = (),
 ):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     if vision:
@@ -55,6 +56,7 @@ def prepare(
             continuation=continuation,
             pending=c.state_view("request_pending_token", 8),
             cursor=cursor,
+            embedding_tables=embedding_tables,
         ),
         vision=(
             dict(

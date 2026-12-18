@@ -42,6 +42,7 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from hyperflare_jetson_recipes.components.disk_embed import DiskQ4EmbedState
 from hyperflare_jetson_recipes.components.fa2_sm87 import FA2SM87Workspace
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
 from hyperflare_jetson_recipes.components.runtime_helpers import (
@@ -63,7 +64,13 @@ from .frontend import (
     prepare as prepare_frontend_config,
     runtime_assets as frontend_runtime_assets,
 )
-from .pool import ContinuationPool, continuation_layout, page_bytes
+from .pool import (
+    ContinuationPool,
+    DEFAULT_DRAFT_GLOBAL_RING_LEN,
+    DRAFT_KV_MODES,
+    continuation_layout,
+    page_bytes,
+)
 from .vision import (
     FEATURES,
     PATCHES,
@@ -111,6 +118,43 @@ class Inkling2MiniParameters(RecipeParameters):
         help="M=2 B4b_10 IMAD percentage (100 = tight_reg 32w/SM peak speed, 0 = low-power oc3-free)",
     )
 
+    offload_embed_disk: bool = param(
+        False,
+        flag="--offload-embed-disk",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help=(
+            "export model.llm.embed.weight (247 MiB Q4_0) as a native Helios IDENTITY NVFP4_E4M3_GLOBAL "
+            "disk-backed EngramTable instead of keeping it resident in VRAM (100% bit-exact)"
+        ),
+    )
+
+    draft_kv_mode: str = param(
+        "paged",
+        flag="--draft-kv-mode",
+        group="advanced options",
+        metavar="MODE",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help=(
+            "DSpark draft KV placement: 'paged' (all 3 layers in global KV pages), "
+            "'swa_ring' (100% bit-exact: local SWA layers {0,2} in per-row ring, global layer 1 paged; -18.2% page_bytes), "
+            "'ring_all' (TV=0 target-exact: all 3 DSpark layers in per-row rings, omit draft_kv pages; -27.3% page_bytes)"
+        ),
+    )
+
+    draft_global_ring_len: int = param(
+        DEFAULT_DRAFT_GLOBAL_RING_LEN,
+        flag="--draft-global-ring-len",
+        group="advanced options",
+        metavar="TOKENS",
+        value_type=int,
+        min_value=PAGE_TOKENS,
+        scope=ParameterScope.COMBINE,
+        help=f"ring buffer length (multiple of {PAGE_TOKENS}) for DSpark global layer 1 in --draft-kv-mode ring_all",
+    )
+
     def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Inkling2MiniParameters:
         explicit = explicit_flags_from_args(args)
         resolved = super().resolve(args, configuration, alias, context)
@@ -133,6 +177,14 @@ class Inkling2MiniParameters(RecipeParameters):
             raise UsageError(
                 f"unsupported --moe-b4-m2-imad {resolved.moe_b4_m2_imad!r}; expected 0 or 100"
             )
+        if resolved.draft_kv_mode not in DRAFT_KV_MODES:
+            raise UsageError(
+                f"unsupported --draft-kv-mode {resolved.draft_kv_mode!r}; expected one of {DRAFT_KV_MODES}"
+            )
+        if int(resolved.draft_global_ring_len) <= 0 or int(resolved.draft_global_ring_len) % PAGE_TOKENS != 0:
+            raise UsageError(
+                f"--draft-global-ring-len must be a positive multiple of {PAGE_TOKENS}, got {resolved.draft_global_ring_len}"
+            )
         return resolved
 
     def adjust_rank_costs(self, costs, context):
@@ -145,11 +197,26 @@ class Inkling2MiniParameters(RecipeParameters):
             extra_graph_bytes = 24 << 20
         elif chunk >= 384:
             extra_graph_bytes = 16 << 20
-        if extra_ring_bytes == 0 and extra_graph_bytes == 0:
+        page_delta = 0
+        if context.root.speculation is not None:
+            mode = self.draft_kv_mode
+            draft_page_layer_bytes = PAGE_TOKENS * 8 * (64 + 8 + 128)  # 204,800 B per K4V8 DSpark layer
+            ring_local_len = max(1024, ((chunk + PAGE_TOKENS - 1) // PAGE_TOKENS) * PAGE_TOKENS)
+            if mode == "swa_ring":
+                # Move 2 local DSpark layers out of global pages (-409.6 KB/page) into per-row ring (+2*ring_local_len*1600 - 409.6 KB).
+                page_delta = -2 * draft_page_layer_bytes
+                extra_ring_bytes += 2 * ring_local_len * 1600 - 2 * draft_page_layer_bytes
+            elif mode == "ring_all":
+                # Move all 3 DSpark layers out of global pages (-614.4 KB/page) into per-row rings.
+                ring_global_len = max(int(self.draft_global_ring_len), ring_local_len)
+                page_delta = -3 * draft_page_layer_bytes
+                extra_ring_bytes += (2 * ring_local_len + ring_global_len) * 1600 - 3 * draft_page_layer_bytes
+        if extra_ring_bytes == 0 and extra_graph_bytes == 0 and page_delta == 0:
             return costs
         return replace(
             costs,
             state_row_bytes=costs.state_row_bytes + extra_ring_bytes,
+            page_bytes=costs.page_bytes + page_delta,
             graph_bytes=costs.graph_bytes + extra_graph_bytes,
             image_state_row_bytes=(
                 costs.image_state_row_bytes + extra_ring_bytes
@@ -222,6 +289,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
 
     moe_layout = config.parameters.moe_weight_layout
     moe_b4_m2_imad = int(config.parameters.moe_b4_m2_imad)
+    offload_embed_disk = bool(config.parameters.offload_embed_disk)
+    draft_kv_mode = str(config.parameters.draft_kv_mode)
+    draft_global_ring_len = int(config.parameters.draft_global_ring_len)
 
     with phase(progress, "Load Inkling-2-Mini PTQ1_0+FWHT128 & Q4_0 weights"), transient_ctx():
         weights = Inkling2MiniWeights.load(
@@ -231,6 +301,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             load_vision=vision_enabled,
             moe_layout=moe_layout,
             moe_b4_m2_imad=moe_b4_m2_imad,
+            offload_embed_disk=offload_embed_disk,
         )
         torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
@@ -244,13 +315,25 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     effective_context = min(config.context, cfg.context_length)
     blocks = (effective_context + PAGE_TOKENS - 1) // PAGE_TOKENS
     slots = request_capacity(config.max_active)
-    layout = continuation_layout(cfg, prefill_chunk=config.prefill_chunk_size, dspark=dspark_enabled)
+    layout = continuation_layout(
+        cfg,
+        prefill_chunk=config.prefill_chunk_size,
+        dspark=dspark_enabled,
+        draft_kv_mode=draft_kv_mode,
+        draft_global_ring_len=draft_global_ring_len,
+    )
     snapshots = max(1, config.snapshot_budget_bytes // layout.row_bytes)
     state_rows = slots + snapshots
 
     pages = config.minimum_pages
     total_memory = torch.cuda.mem_get_info(device)[1]
-    bytes_per_page = page_bytes(cfg, dspark=dspark_enabled)
+    bytes_per_page = page_bytes(
+        cfg,
+        dspark=dspark_enabled,
+        draft_kv_mode=draft_kv_mode,
+        prefill_chunk=config.prefill_chunk_size,
+        draft_global_ring_len=draft_global_ring_len,
+    )
 
     kv_va_budget = total_memory
     row_va_budget = total_memory
@@ -273,20 +356,36 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             device,
             prefill_chunk=config.prefill_chunk_size,
             dspark=dspark_enabled,
+            draft_kv_mode=draft_kv_mode,
+            draft_global_ring_len=draft_global_ring_len,
             storage=core_storage,
             maximum_pages=max(pages, kv_va_budget // bytes_per_page),
             maximum_rows=max(state_rows + 1, row_va_budget // layout.row_bytes),
             backed_slots=min(state_rows + 1, 1 + slots) if core_storage is not None else None,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=cfg.valid_vocabulary, capacity=slots)
+        max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
         inputs = SingleTableBatchInputs.allocate(
-            max(config.prefill_chunk_size, slots, max_spec_tokens), blocks, device, capacity=slots,
+            max_tokens, blocks, device, capacity=slots,
         )
         admission = AdmissionBuffers.allocate(device, vocab_size=cfg.valid_vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + completion_tokens), device=device)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        disk_embed: DiskQ4EmbedState | None = None
+        if offload_embed_disk:
+            assert weights.embed_core_data is not None
+            disk_embed = DiskQ4EmbedState.allocate(
+                cfg.valid_vocabulary,
+                cfg.hidden,
+                max_tokens,
+                device,
+                frame=frame,
+                dspark=dspark_enabled,
+                host_allocator=None if core_storage is None else core_storage.host_allocate,
+                core_data=weights.embed_core_data,
+            )
 
         vision_inputs = vision_prefill = vision_state = None
         if vision_enabled:
@@ -312,7 +411,6 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         if core_storage is not None:
             core_storage.seal_low_window()
 
-        max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
         max_dequant_elems = 1024 * 1024
         ptq1_ws = PTQ1Workspace(
             device,
@@ -350,6 +448,12 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     if weights.layers and weights.layers[0].w13_q26 is not None:
         identity_payload["moe_weight_layout"] = "b4b_10"
         identity_payload["moe_b4_m2_imad"] = int(weights.moe_b4_m2_imad)
+    if offload_embed_disk:
+        identity_payload["offload_embed_disk"] = True
+    if draft_kv_mode != "paged":
+        identity_payload["draft_kv_mode"] = draft_kv_mode
+        if draft_kv_mode == "ring_all":
+            identity_payload["draft_global_ring_len"] = draft_global_ring_len
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
     session = RecordedPreparationSession(
@@ -376,6 +480,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         frame_index=frame,
         submission_sequence=sequence,
         **completion.buffers(),
+        **({} if disk_embed is None else disk_embed.buffers()),
         **({} if not vision_enabled else {**vision_inputs.buffers(), **vision_prefill.buffers()}),
     )
 
@@ -409,7 +514,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 decoder = PreparedInkling2MiniDecoder(
                     weights, pool, tokens=capacity, rows=1, mode="prefill",
                     ptq1_ws=ptq1_ws, device=device, capture_target_layers=target_taps,
-                    vision_state=vision_state,
+                    vision_state=vision_state, disk_embed=disk_embed, sequence=sequence,
                 )
                 batch = PreparedBatch(
                     inputs, requests, rows=1, tokens=capacity, mode="prefill", pool=pool,
@@ -436,7 +541,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             if not enabled:
                 for capacity in reversed(batch_sizes):
                     decoder = PreparedInkling2MiniDecoder(
-                        weights, pool, tokens=capacity, rows=capacity, mode="decode", ptq1_ws=ptq1_ws, device=device,
+                        weights, pool, tokens=capacity, rows=capacity, mode="decode",
+                        ptq1_ws=ptq1_ws, device=device, disk_embed=disk_embed, sequence=sequence,
                     )
                     batch = PreparedBatch(inputs, requests, rows=capacity, tokens=capacity, mode="decode", pool=pool)
                     gen = PreparedGeneration(
@@ -491,12 +597,17 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                     batch=b, width=w, max_pages=blocks,
                     ptq1_ws=ptq1_ws, fi_ws=fi_ws,
                     rng=spec_rng, draft_generation=draft_generation, draft_offset=draft_offset,
-                    device=device, session=session,
+                    device=device, session=session, disk_embed=disk_embed,
                 )
                 add(f"speculative{b}x{w}", op, "speculative", b, w, spec_inputs, enabled=True)
 
     with phase(progress, "Prepare and tune kernels") as stage:
-        tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        if getattr(session, "_recorded_requests", True):
+            tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        else:
+            # Inkling-2-Mini uses custom SM87 CUDA extensions with zero b12x tuning requests.
+            session._tune_status = "ready"
+            tuning = {}
 
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -576,6 +687,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             drafting=dspark_enabled,
             vision=vision_enabled,
             image_slots=config.image_concurrency,
+            embedding_tables=() if disk_embed is None else disk_embed.table_indices,
         ),
     )
     if dspark_enabled:
@@ -587,6 +699,11 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             speculative_fixed_width=config.speculative_fixed_width,
         )
 
+    offloaded_embed_bytes = (
+        0
+        if weights.embed_core_data is None
+        else int(weights.embed_core_data.qs_nbytes + weights.embed_core_data.scales_nbytes)
+    )
     free, total = torch.cuda.mem_get_info(device)
     memory = dict(
         rank=0,
@@ -594,7 +711,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         device=config.device,
         weights_bytes=weights.allocated_bytes,
         mapped_host_bytes=0,
-        offloaded_bytes=0,
+        offloaded_bytes=offloaded_embed_bytes,
         continuation_bytes=pool.backing.nbytes,
         state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
@@ -622,8 +739,23 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         *[t for enc in vision_owners for t in enc.scratch_tensors()],
         *(() if vision_inputs is None else (vision_inputs.vision_pixel_values,)),
         *(() if vision_state is None else (vision_state.arena,)),
+        *(
+            ()
+            if disk_embed is None
+            else (
+                disk_embed.stage0.staged_qs,
+                disk_embed.stage0.staged_scales,
+                *(
+                    ()
+                    if disk_embed.stage1 is None
+                    else (disk_embed.stage1.staged_qs, disk_embed.stage1.staged_scales)
+                ),
+            )
+        ),
     ]
-    rebuild_components = ["embed", "unembed", "embed_norm", "final_norm", "output_query", "cross_pass_queries_t"]
+    rebuild_components = ["unembed", "embed_norm", "final_norm", "output_query", "cross_pass_queries_t"]
+    if weights.embed is not None:
+        rebuild_components.insert(0, "embed")
     if dspark_enabled:
         rebuild_components.append("dspark")
     if vision_enabled:
@@ -644,11 +776,14 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         server_config=server_config,
         memory_report=memory,
         close_resources=(),
+        core_data=disk_embed,
+        export_events=None if disk_embed is None else disk_embed.events(),
+        embedding_catalog=None if disk_embed is None else disk_embed.resident_catalog(),
         export_zero_ranges=(*completion.zero_ranges(), *storage_ranges(scratch_zero_tensors)),
         resources=(
             weights, pool, requests, inputs, admission, commands, completion,
             ptq1_ws, fi_ws, spec_rng, draft_generation, draft_offset,
-            vision_inputs, vision_prefill, vision_state, *vision_owners,
+            disk_embed, vision_inputs, vision_prefill, vision_state, *vision_owners,
             forwards, compiled, stream, graph_pool, session,
         ),
     )
