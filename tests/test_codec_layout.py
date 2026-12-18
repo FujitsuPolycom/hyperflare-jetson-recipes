@@ -167,3 +167,36 @@ def test_inkling2_mini_emits_valid_per_plane_k4v8_codec_layout():
                 assert by_key[("cache.draft_kv", 0)] == (65_536, E.BYTES)
                 assert by_key[("cache.draft_kv", 65_536)] == (8_192, E.BYTES)
                 assert by_key[("cache.draft_kv", 73_728)] == (131_072, E.FP8_PAGE_512)
+
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.pool import draft_kv_layout
+
+    for prefill_chunk in (128, 384, 512):
+        ring_len = cfg.ring_len(prefill_chunk)
+        for mode in ("swa_ring", "ring_all"):
+            dl = draft_kv_layout(cfg, prefill_chunk=prefill_chunk, dspark=True, draft_kv_mode=mode)
+            layout = continuation_layout(cfg, prefill_chunk=prefill_chunk, dspark=True, draft_kv_mode=mode)
+            pages = {
+                name: torch.zeros((2, *shape), dtype=torch.uint8)
+                for name, shape in page_specs(cfg, dspark=True, draft_kv_mode=mode, prefill_chunk=prefill_chunk)
+            }
+            pool = SimpleNamespace(layout=layout, pages=pages, config=cfg, ring_len=ring_len, draft_kv=dl)
+            pool.codec_layout = lambda regions, buffers, _p=pool: ContinuationPool.codec_layout(_p, regions, buffers)
+            buffers = {}
+            parsed = _assert_selene_plan_invariants(
+                inkling2_contract.prepare({}, buffers, pool, vocabulary=cfg.valid_vocabulary, drafting=True),
+                pool,
+            )
+            by_key = {(f.buffer, f.offset): (f.length, f.encoding) for f in parsed.cache.codec_layout.fields}
+            dl_off = layout.region("draft_local_kv").offset
+            assert by_key[("state_pool", dl_off)] == (65_536, E.BYTES)
+            assert by_key[("state_pool", dl_off + 65_536)] == (8_192, E.BYTES)
+            assert by_key[("state_pool", dl_off + 73_728)] == (131_072, E.FP8_PAGE_512)
+            if mode == "swa_ring":
+                assert "draft_kv" in pages
+                assert pages["draft_kv"].shape == (2, 204_800)
+                assert by_key[("cache.draft_kv", 0)] == (65_536, E.BYTES)
+            else:
+                assert "draft_kv" not in pages
+                dg_off = layout.region("draft_global_kv").offset
+                assert by_key[("state_pool", dg_off)] == (65_536, E.BYTES)
+                assert by_key[("state_pool", dg_off + 73_728)] == (131_072, E.FP8_PAGE_512)

@@ -102,6 +102,8 @@ class PreparedInkling2MiniDecoder:
         num_decode_splits: int = 8,
         capture_target_layers: tuple[int, ...] = (),
         vision_state=None,
+        disk_embed=None,
+        sequence: torch.Tensor | None = None,
     ):
         self.weights = weights
         self.config = weights.config
@@ -116,6 +118,8 @@ class PreparedInkling2MiniDecoder:
         self._tap_index = {int(v): idx for idx, v in enumerate(self.capture_target_layers)}
         self.last_auxiliary: torch.Tensor | None = None
         self.vision_state = vision_state
+        self.disk_embed = disk_embed
+        self.sequence = sequence
 
         self.physical_layers = tuple(_PreparedPhysicalLayer(lw, weights.config, ptq1_ws, moe_b4_m2_imad=weights.moe_b4_m2_imad) for lw in weights.layers)
         self.lm_head = Q4Linear(
@@ -214,6 +218,7 @@ class PreparedInkling2MiniDecoder:
         metadata,
         *,
         return_verify_extras: bool = False,
+        precomputed_embed: torch.Tensor | None = None,
     ):
         w = self.weights
         cfg = self.config
@@ -244,10 +249,18 @@ class PreparedInkling2MiniDecoder:
         d_active_m = m.live_counts[:1].to(torch.int32).contiguous() if (is_prefill and B == 1) else None
 
         # Token embeddings (Q4_0) -> embed_norm -> zero out padding tokens (pos < 0)
-        embedded = q4_0_embedding(
-            w.embed.qs, w.embed.scales, m.token_ids.to(torch.int32),
-            vocab_size=w.embed.out_features, hidden_size=H,
-        )
+        if precomputed_embed is not None:
+            embedded = precomputed_embed
+        elif self.disk_embed is not None:
+            assert self.sequence is not None
+            req_ids = torch.where(positions_i64 >= 0, m.token_ids.to(torch.int64), -1)
+            embedded = self.disk_embed.embed_single_stage(req_ids, sequence=self.sequence, total_rows=T)
+        else:
+            assert w.embed is not None
+            embedded = q4_0_embedding(
+                w.embed.qs, w.embed.scales, m.token_ids.to(torch.int32),
+                vocab_size=w.embed.out_features, hidden_size=H,
+            )
         partial = rmsnorm_bf16(embedded, w.embed_norm, eps)
         del embedded
         if self.vision_state is not None and is_prefill:
