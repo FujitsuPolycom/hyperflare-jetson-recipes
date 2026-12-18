@@ -534,7 +534,7 @@ def test_distribution_chunk_width_batched() -> None:
 
 def test_prebuilt_ext_dir_zero_nvcc_loader(tmp_path) -> None:
     import os
-    from hyperflare_jetson_recipes.components.tailskip import _try_load_prebuilt_ext
+    from hyperflare_jetson_recipes.components.dflash_verify import _try_load_prebuilt_ext
 
     fake_mod = tmp_path / "dummy_stage2_prebuilt_ext.py"
     fake_mod.write_text("MAGIC = 87\n", encoding="utf-8")

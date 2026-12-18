@@ -3933,34 +3933,6 @@ void q4_0_hmma_active_m_bf16(
     }
 }
 
-void q4_0_dequant_bf16(torch::Tensor qs, torch::Tensor scales, torch::Tensor out) {
-    const int64_t nb32 = scales.numel();
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
-    const int64_t threads = nb32 * 2;
-    const int grid = (int)((threads + 255) / 256);
-    q4_0_dequant_bf16_kernel<<<grid, 256, 0, stream>>>(
-        reinterpret_cast<const uint4 *>(qs.data_ptr()),
-        reinterpret_cast<const __half *>(scales.data_ptr()),
-        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
-        nb32
-    );
-}
-
-void q4_0_embedding_bf16(torch::Tensor qs, torch::Tensor scales, torch::Tensor ids, torch::Tensor out, int64_t vocab_size) {
-    const int64_t T = ids.numel();
-    const int64_t K = out.size(-1);
-    TORCH_CHECK(K % QK_Q8_0 == 0);
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
-    const uint4 * qp = reinterpret_cast<const uint4 *>(qs.data_ptr());
-    const __half * sp = reinterpret_cast<const __half *>(scales.data_ptr());
-    __nv_bfloat16 * dst = reinterpret_cast<__nv_bfloat16 *>(out.data_ptr());
-    if (ids.dtype() == torch::kInt32) {
-        q4_0_embedding_bf16_kernel<int32_t><<<(unsigned)T, 256, 0, stream>>>(qp, sp, ids.data_ptr<int32_t>(), dst, vocab_size, K);
-    } else {
-        q4_0_embedding_bf16_kernel<int64_t><<<(unsigned)T, 256, 0, stream>>>(qp, sp, ids.data_ptr<int64_t>(), dst, vocab_size, K);
-    }
-}
-
 void fused_dflash_block_attn_merge_bf16(
     torch::Tensor q, torch::Tensor k_blk, torch::Tensor v_blk,
     torch::Tensor o_ctx, torch::Tensor lse_ctx_log2, torch::Tensor ctx_seqlens,

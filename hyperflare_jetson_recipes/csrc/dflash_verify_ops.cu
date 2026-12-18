@@ -8,8 +8,8 @@
 //   - Exact global top_k/top_p/min_p renormalization + ascending-ID support sort.
 //   - Sparse highest-index-owner draft support deduplication and bit-exact
 //     curandStatePhilox4_32_10_t chain rejection + residual sampling (TV = 0).
-//   - Zero-allocation GPU-predicated fallback kernel for top_k > 64 / top_k == 0 /
-//     >64-way score ties.
+//   - Multi-CTA tiled zero-dense-allocation GPU-predicated fallback kernels for
+//     top_k > 64 / top_k == 0 / >64-way score ties.
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -138,6 +138,9 @@ __device__ __forceinline__ void warp_reduce_max_softmax_idx(
 // ===========================================================================
 constexpr int DFLASH_TILES = 64;
 constexpr int DFLASH_MAX_SUP = 64;
+constexpr int DFLASH_FB_TILES = 16;
+constexpr int DFLASH_FB_BINS = 2048;
+constexpr int DFLASH_FB_MAX_CANDS = 4096;
 constexpr uint64_t DFLASH_TARGET_RNG_DOMAIN = 0x4D54505F56455249ULL;
 
 struct __align__(16) DFlashTileStat {
@@ -162,6 +165,111 @@ struct __align__(16) DFlashColMeta {
     uint8_t use_sparse;
     uint8_t pad0;
 };
+
+struct __align__(16) DFlashFBColState {
+    float z_k;
+    float z_gt;
+    float s_minp;
+    float sum_gt;
+    float rem_p;
+    float sc_lo;
+    float sc_hi;
+    uint32_t chosen0;
+    int32_t rem_k;
+    uint32_t bin_cnt;
+    uint32_t cand_cnt;
+    uint32_t need_tk;
+    uint32_t p_done;
+    uint32_t pad[3];
+};
+static_assert(sizeof(DFlashFBColState) == 64, "DFlashFBColState must be 64B");
+
+struct __align__(16) DFlashFBReqState {
+    int32_t pos;
+    float u_res;
+    int32_t pad[2];
+};
+static_assert(sizeof(DFlashFBReqState) == 16, "DFlashFBReqState must be 16B");
+
+__device__ __forceinline__ float * fb_hist_f32_ptr(float * tile_cs, const int rc) {
+    return tile_cs + (int64_t)rc * (DFLASH_TILES * DFLASH_MAX_SUP);
+}
+
+__device__ __forceinline__ uint32_t * fb_hist_u32_ptr(float * tile_cs, const int rc) {
+    return reinterpret_cast<uint32_t *>(tile_cs + (int64_t)rc * (DFLASH_TILES * DFLASH_MAX_SUP) + DFLASH_FB_BINS);
+}
+
+__device__ __forceinline__ float * fb_cands_ptr(float * tile_cs, const int rc) {
+    return tile_cs + (int64_t)rc * (DFLASH_TILES * DFLASH_MAX_SUP);
+}
+
+__device__ __forceinline__ DFlashFBColState * fb_col_state_ptr(int32_t * tile_cid, const int rc) {
+    return reinterpret_cast<DFlashFBColState *>(tile_cid + (int64_t)rc * (DFLASH_TILES * DFLASH_MAX_SUP));
+}
+
+__device__ __forceinline__ DFlashFBReqState * fb_req_state_ptr(int32_t * tile_cid, const int b, const int W) {
+    return reinterpret_cast<DFlashFBReqState *>(tile_cid + (int64_t)(b * W) * (DFLASH_TILES * DFLASH_MAX_SUP) + 16);
+}
+
+__device__ __forceinline__ float * fb_res_tile_sum_ptr(int32_t * tile_cid, const int b, const int W) {
+    return reinterpret_cast<float *>(tile_cid + (int64_t)(b * W) * (DFLASH_TILES * DFLASH_MAX_SUP) + 32);
+}
+
+__device__ __forceinline__ int32_t * fb_res_tile_last_ptr(int32_t * tile_cid, const int b, const int W) {
+    return tile_cid + (int64_t)(b * W) * (DFLASH_TILES * DFLASH_MAX_SUP) + 96;
+}
+
+__device__ __forceinline__ void init_fb_col_state(
+    const int rc,
+    const float m,
+    const float z,
+    const int tk,
+    const int V,
+    const float tp,
+    const float mp,
+    DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int tid
+) {
+    const float inv_z = 1.0f / z;
+    const bool inv_ok = (inv_z > 0.0f) && is_finite_bits(inv_z);
+    const bool need_tk = (tk < V);
+    const bool trivial_p = (!need_tk) && (tp >= 1.0f) && (mp <= 0.0f);
+    if (tid == 0) {
+        DFlashColMeta cm{};
+        cm.m = m;
+        cm.inv_zk = inv_ok ? inv_z : 0.0f;
+        cm.pivot_k = -INFINITY;
+        cm.eff_pivot_p = 0.0f;
+        cm.inv_final = (trivial_p && inv_ok) ? inv_z : 0.0f;
+        cm.sup_cnt = 0;
+        cm.col_valid = (inv_ok || need_tk) ? 1u : 0u;
+        cm.col_ok = (trivial_p && inv_ok) ? 1u : 0u;
+        cm.use_sparse = 0u;
+        col_meta[rc] = cm;
+
+        DFlashFBColState st{};
+        st.z_k = z;
+        st.z_gt = 0.0f;
+        st.s_minp = 0.0f;
+        st.sum_gt = 0.0f;
+        st.rem_p = tp;
+        st.sc_lo = -INFINITY;
+        st.sc_hi = INFINITY;
+        st.chosen0 = 0u;
+        st.rem_k = tk;
+        st.bin_cnt = 0u;
+        st.cand_cnt = 0u;
+        st.need_tk = need_tk ? 1u : 0u;
+        st.p_done = (trivial_p || (!need_tk && !inv_ok)) ? 1u : 0u;
+        *fb_col_state_ptr(tile_cid, rc) = st;
+    }
+    if (!trivial_p && (need_tk || inv_ok)) {
+        uint32_t * h = reinterpret_cast<uint32_t *>(tile_cs + (int64_t)rc * (DFLASH_TILES * DFLASH_MAX_SUP));
+        for (int i = tid; i < DFLASH_TILES * DFLASH_MAX_SUP; i += 256) h[i] = 0u;
+    }
+}
 
 __device__ __forceinline__ float eval_dflash_target_score(
     const __nv_bfloat16 * __restrict__ logits_row,
@@ -481,8 +589,8 @@ __global__ void sm87_dflash_score_tile_topk_kernel(
 __launch_bounds__(256, 2)
 __global__ void sm87_dflash_merge_target_kernel(
     const DFlashTileStat * __restrict__ tile_stats, // [B*W, 64]
-    const float * __restrict__ tile_cand_s,         // [B*W, 64, 64]
-    const int32_t * __restrict__ tile_cand_id,      // [B*W, 64, 64]
+    float * __restrict__ tile_cs,                   // [B*W, 64, 64] (reused as FB hist/cands)
+    int32_t * __restrict__ tile_cid,                // [B*W, 64, 64] (reused as FB state)
     const int64_t * __restrict__ drafts,            // [B, W-1] or nullptr
     const int32_t * __restrict__ slots,             // [B]
     const int64_t * __restrict__ generations,       // [B]
@@ -627,12 +735,7 @@ __global__ void sm87_dflash_merge_target_kernel(
     const float mp = __ldg(params + safe * 6 + 2);
 
     if (tk > DFLASH_MAX_SUP || cant_tile != 0 || total_cands <= 0 || total_cands > 4096) {
-        if (tid == 0) {
-            DFlashColMeta cm{};
-            cm.m = m; cm.inv_zk = 1.0f / z;
-            cm.col_valid = 1u; cm.col_ok = 0u; cm.use_sparse = 0u;
-            col_meta[rc] = cm;
-        }
+        init_fb_col_state(rc, m, z, tk, V, tp, mp, col_meta, tile_cs, tile_cid, tid);
         return;
     }
 
@@ -642,8 +745,8 @@ __global__ void sm87_dflash_merge_target_kernel(
         const int cnt  = sm_tile_off[t + 1] - base;
         const int64_t sidx = ((int64_t)rc * DFLASH_TILES + t) * DFLASH_MAX_SUP;
         for (int j = lane; j < cnt; j += 32) {
-            sm_cs[base + j]  = tile_cand_s[sidx + j];
-            sm_cid[base + j] = tile_cand_id[sidx + j];
+            sm_cs[base + j]  = tile_cs[sidx + j];
+            sm_cid[base + j] = tile_cid[sidx + j];
         }
     }
     __syncthreads();
@@ -718,12 +821,7 @@ __global__ void sm87_dflash_merge_target_kernel(
     const int kept_k = sm_kept_cnt;
     // Exact completeness check: no un-emitted tile element >= pivot_k AND <= 64 total top-k survivors!
     if (max_spill >= pivot_k || kept_k <= 0 || kept_k > DFLASH_MAX_SUP) {
-        if (tid == 0) {
-            DFlashColMeta cm{};
-            cm.m = m; cm.inv_zk = 1.0f / z;
-            cm.col_valid = 1u; cm.col_ok = 0u; cm.use_sparse = 0u;
-            col_meta[rc] = cm;
-        }
+        init_fb_col_state(rc, m, z, tk, V, tp, mp, col_meta, tile_cs, tile_cid, tid);
         return;
     }
 
@@ -1061,38 +1159,1013 @@ __global__ void sm87_dflash_sparse_verify_kernel(
     }
 }
 
-// Zero-allocation GPU-predicated fallback kernel when top_k > 64 / top_k == 0 / >64-way tie!
-// Line 1 exits in 2 instructions whenever need_fallback[b] == 0 (99.9999% of steps!).
+// ===========================================================================
+// Multi-CTA tiled zero-dense-allocation GPU-predicated fallback kernels for
+// top_k > 64 / top_k == 0 / >64-way score ties.
+// All kernels exit in 2 instructions whenever use_sparse != 0 or need_fb == 0.
+// Reuses tile_cs (16 KiB/col) and tile_cid (16 KiB/col) inside work_u8.
+// ===========================================================================
+
+__device__ __forceinline__ int warp_reduce_max_i32(int val) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val = max(val, __shfl_xor_sync(0xFFFFFFFFu, val, off, WARP_SIZE));
+    }
+    return val;
+}
+
+__device__ __forceinline__ void fb_finalize_col_p(
+    DFlashColMeta & cm,
+    DFlashFBColState * st,
+    const float eff_pivot_p,
+    const float s_fin
+) {
+    const float inv_zk = cm.inv_zk;
+    const bool ok_s = (s_fin > 0.0f) && is_finite_bits(s_fin);
+    const float inv_final = ok_s ? (inv_zk / s_fin) : 0.0f;
+    const bool ok_f = ok_s && (inv_final > 0.0f) && is_finite_bits(inv_final);
+    cm.eff_pivot_p = eff_pivot_p;
+    cm.inv_final = ok_f ? inv_final : 0.0f;
+    cm.col_valid = ok_f ? 1u : 0u;
+    cm.col_ok = ok_f ? 1u : 0u;
+    st->p_done = 1u;
+}
+
 __launch_bounds__(256, 2)
-__global__ void sm87_dflash_dense_fallback_verify_kernel(
-    const int32_t * __restrict__ need_fallback,        // [B]
-    const __nv_bfloat16 * __restrict__ logits_bw,      // [B, W, V]
-    const int32_t * __restrict__ histogram,            // [cap, hist_stride]
-    const int32_t * __restrict__ gmask,                // [cap, mask_stride]
-    const int32_t * __restrict__ gram_enabled,         // [cap]
-    const int32_t * __restrict__ top_k,                // [cap]
-    const float * __restrict__ params,                 // [cap, 6]
-    DFlashColMeta * __restrict__ col_meta,             // [B*W]
-    const int64_t * __restrict__ draft_sup_ids,        // [B, W-1, 64] or nullptr
-    const float * __restrict__ draft_sup_probs,        // [B, W-1, 64] or nullptr
-    const int64_t * __restrict__ drafts,               // [B, W-1] or nullptr
-    const uint8_t * __restrict__ draft_valid,          // [B, W-1] or nullptr
-    const int32_t * __restrict__ slots,                // [B]
-    const int64_t * __restrict__ generations,          // [B]
-    const int32_t * __restrict__ live_rows,            // [1]
-    const int64_t * __restrict__ req_gen,              // [cap]
-    const int32_t * __restrict__ req_status,           // [cap]
-    const uint64_t * __restrict__ req_seed,            // [cap]
-    const int64_t * __restrict__ rng_gen,              // [cap]
-    const int64_t * __restrict__ rng_off,              // [cap]
-    const int32_t * __restrict__ token_limits,         // [B]
-    int64_t * __restrict__ out_token_ids,              // [B, W]
-    int32_t * __restrict__ out_proposed_count,         // [B]
-    int32_t * __restrict__ out_accepted_drafts,        // [B]
-    int32_t * __restrict__ out_offered_drafts,         // [B]
-    uint8_t * __restrict__ out_valid,                  // [B]
-    int64_t * __restrict__ out_rng_increment,          // [B]
-    float * __restrict__ out_survival,                 // [B, W-1] or nullptr
+__global__ void sm87_dflash_fb_tk_hist0_kernel(
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const int64_t * __restrict__ drafts,
+    const int32_t * __restrict__ slots,
+    const DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int64_t hist_stride,
+    const int64_t mask_stride,
+    const int32_t capacity,
+    const int32_t W,
+    const int32_t V
+) {
+    const int rc = blockIdx.y;
+    const DFlashColMeta cm = col_meta[rc];
+    if (cm.use_sparse != 0u || cm.col_valid == 0u) return;
+    const DFlashFBColState * st = fb_col_state_ptr(tile_cid, rc);
+    if (st->need_tk == 0u) return;
+
+    const int blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int row = rc / W;
+    const int col = rc - row * W;
+    const int32_t sl = __ldg(slots + row);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+
+    const float temp = __ldg(params + safe * 6 + 0);
+    const float rep  = __ldg(params + safe * 6 + 3);
+    const float pres = __ldg(params + safe * 6 + 4);
+    const float freq = __ldg(params + safe * 6 + 5);
+    const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
+    const bool gram_en = (__ldg(gram_enabled + safe) != 0);
+
+    const __nv_bfloat16 * lrow = logits_bw + (int64_t)rc * V;
+    const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
+    const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
+    const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)row * (W - 1)) : nullptr;
+
+    __shared__ uint32_t sm_cnt[DFLASH_FB_BINS];
+    for (int i = tid; i < DFLASH_FB_BINS; i += 256) sm_cnt[i] = 0u;
+    __syncthreads();
+
+    const int tile_stride = (V + DFLASH_FB_TILES - 1) / DFLASH_FB_TILES;
+    const int v_start = blk * tile_stride;
+    const int v_end   = min(V, v_start + tile_stride);
+    for (int i = v_start + tid; i < v_end; i += 256) {
+        const float sc = eval_dflash_target_score(
+            lrow, hist_row, gmask_row, drafts_row, col, i, V, temp, rep, pres, freq, neutral, gram_en
+        );
+        if (sc > -1e38f) {
+            const uint32_t bin = float_to_ordered_u32(sc) >> 21;
+            atomicAdd(&sm_cnt[bin], 1u);
+        }
+    }
+    __syncthreads();
+
+    uint32_t * g_cnt = fb_hist_u32_ptr(tile_cs, rc);
+    for (int i = tid; i < DFLASH_FB_BINS; i += 256) {
+        const uint32_t v = sm_cnt[i];
+        if (v != 0u) atomicAdd(&g_cnt[i], v);
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void sm87_dflash_fb_tk_red0_kernel(
+    const int32_t * __restrict__ slots,
+    const float * __restrict__ params,
+    DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int32_t capacity,
+    const int32_t W
+) {
+    const int rc = blockIdx.x;
+    DFlashColMeta cm = col_meta[rc];
+    if (cm.use_sparse != 0u || cm.col_valid == 0u) return;
+    DFlashFBColState * st = fb_col_state_ptr(tile_cid, rc);
+    if (st->need_tk == 0u) return;
+
+    const int tid = threadIdx.x;
+    __shared__ uint32_t sm_cnt[DFLASH_FB_BINS];
+    __shared__ uint32_t sm_grp[256];
+    __shared__ int sm_need_zero;
+
+    uint32_t * g_cnt = fb_hist_u32_ptr(tile_cs, rc);
+    uint32_t gsum = 0u;
+    const int base = tid * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t v = g_cnt[base + j];
+        sm_cnt[base + j] = v;
+        gsum += v;
+    }
+    sm_grp[tid] = gsum;
+    __syncthreads();
+
+    if (tid == 0) {
+        int rem = st->rem_k;
+        int chosen_grp = -1;
+        for (int g = 255; g >= 0; --g) {
+            const int c = static_cast<int>(sm_grp[g]);
+            if (c >= rem) { chosen_grp = g; break; }
+            rem -= c;
+        }
+        if (chosen_grp < 0) {
+            // Total finite tokens < tk: keep all finite tokens (pivot_k = -INF, z_k = z)
+            const int row = rc / W;
+            const int32_t sl = __ldg(slots + row);
+            const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+            const float tp = __ldg(params + safe * 6 + 1);
+            const float mp = __ldg(params + safe * 6 + 2);
+            const float inv_z = 1.0f / st->z_k;
+            const bool inv_ok = (inv_z > 0.0f) && is_finite_bits(inv_z);
+            cm.pivot_k = -INFINITY;
+            cm.inv_zk = inv_ok ? inv_z : 0.0f;
+            st->need_tk = 0u;
+            if (!inv_ok) {
+                cm.col_valid = 0u; cm.col_ok = 0u; st->p_done = 1u;
+                sm_need_zero = 0;
+            } else if (tp >= 1.0f && mp <= 0.0f) {
+                cm.eff_pivot_p = 0.0f; cm.inv_final = inv_z; cm.col_ok = 1u; st->p_done = 1u;
+                sm_need_zero = 0;
+            } else {
+                st->p_done = 0u; st->s_minp = 0.0f; st->sum_gt = 0.0f; st->rem_p = tp;
+                sm_need_zero = 1;
+            }
+            col_meta[rc] = cm;
+        } else {
+            uint32_t chosen = 0u;
+            for (int j = 7; j >= 0; --j) {
+                const int bin = chosen_grp * 8 + j;
+                const int c = static_cast<int>(sm_cnt[bin]);
+                if (c >= rem) { chosen = static_cast<uint32_t>(bin); break; }
+                rem -= c;
+            }
+            st->chosen0 = chosen;
+            st->rem_k = rem;
+            st->bin_cnt = sm_cnt[chosen];
+            st->cand_cnt = 0u;
+            st->z_gt = 0.0f;
+            sm_need_zero = 0;
+        }
+    }
+    __syncthreads();
+    if (sm_need_zero != 0) {
+        uint32_t * h = reinterpret_cast<uint32_t *>(tile_cs + (int64_t)rc * (DFLASH_TILES * DFLASH_MAX_SUP));
+        for (int i = tid; i < DFLASH_TILES * DFLASH_MAX_SUP; i += 256) h[i] = 0u;
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void sm87_dflash_fb_tk_collect_kernel(
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const int64_t * __restrict__ drafts,
+    const int32_t * __restrict__ slots,
+    const DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int64_t hist_stride,
+    const int64_t mask_stride,
+    const int32_t capacity,
+    const int32_t W,
+    const int32_t V
+) {
+    const int rc = blockIdx.y;
+    const DFlashColMeta cm = col_meta[rc];
+    if (cm.use_sparse != 0u || cm.col_valid == 0u) return;
+    DFlashFBColState * st = fb_col_state_ptr(tile_cid, rc);
+    if (st->need_tk == 0u || st->bin_cnt > DFLASH_FB_MAX_CANDS) return;
+
+    const int blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = rc / W;
+    const int col = rc - row * W;
+    const int32_t sl = __ldg(slots + row);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+
+    const float temp = __ldg(params + safe * 6 + 0);
+    const float rep  = __ldg(params + safe * 6 + 3);
+    const float pres = __ldg(params + safe * 6 + 4);
+    const float freq = __ldg(params + safe * 6 + 5);
+    const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
+    const bool gram_en = (__ldg(gram_enabled + safe) != 0);
+
+    const __nv_bfloat16 * lrow = logits_bw + (int64_t)rc * V;
+    const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
+    const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
+    const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)row * (W - 1)) : nullptr;
+
+    const uint32_t chosen0 = st->chosen0;
+    const float m = cm.m;
+    float * cands = fb_cands_ptr(tile_cs, rc);
+
+    const int tile_stride = (V + DFLASH_FB_TILES - 1) / DFLASH_FB_TILES;
+    const int v_start = blk * tile_stride;
+    const int v_end   = min(V, v_start + tile_stride);
+
+    float z_gt_loc = 0.0f;
+    for (int i = v_start + tid; i < v_end; i += 256) {
+        const float sc = eval_dflash_target_score(
+            lrow, hist_row, gmask_row, drafts_row, col, i, V, temp, rep, pres, freq, neutral, gram_en
+        );
+        if (sc > -1e38f) {
+            const uint32_t bin = float_to_ordered_u32(sc) >> 21;
+            if (bin > chosen0) {
+                z_gt_loc += __expf(sc - m);
+            } else if (bin == chosen0) {
+                const uint32_t pos = atomicAdd(&st->cand_cnt, 1u);
+                if (pos < DFLASH_FB_MAX_CANDS) cands[pos] = (sc == 0.0f) ? 0.0f : sc;
+            }
+        }
+    }
+
+    __shared__ float sm_f[8];
+    z_gt_loc = warp_reduce_sum_f32(z_gt_loc);
+    if (lane == 0) sm_f[warp] = z_gt_loc;
+    __syncthreads();
+    if (warp == 0) {
+        float s = warp_reduce_sum_f32((lane < 8) ? sm_f[lane] : 0.0f);
+        if (lane == 0 && s > 0.0f) atomicAdd(&st->z_gt, s);
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void sm87_dflash_fb_tk_red1_kernel(
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const int64_t * __restrict__ drafts,
+    const int32_t * __restrict__ slots,
+    DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int64_t hist_stride,
+    const int64_t mask_stride,
+    const int32_t capacity,
+    const int32_t W,
+    const int32_t V
+) {
+    const int rc = blockIdx.x;
+    DFlashColMeta cm = col_meta[rc];
+    if (cm.use_sparse != 0u || cm.col_valid == 0u) return;
+    DFlashFBColState * st = fb_col_state_ptr(tile_cid, rc);
+    if (st->need_tk == 0u) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = rc / W;
+    const int col = rc - row * W;
+    const int32_t sl = __ldg(slots + row);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+
+    const float temp = __ldg(params + safe * 6 + 0);
+    const float tp   = __ldg(params + safe * 6 + 1);
+    const float mp   = __ldg(params + safe * 6 + 2);
+    const float rep  = __ldg(params + safe * 6 + 3);
+    const float pres = __ldg(params + safe * 6 + 4);
+    const float freq = __ldg(params + safe * 6 + 5);
+    const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
+    const bool gram_en = (__ldg(gram_enabled + safe) != 0);
+
+    const __nv_bfloat16 * lrow = logits_bw + (int64_t)rc * V;
+    const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
+    const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
+    const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)row * (W - 1)) : nullptr;
+
+    __shared__ uint32_t sm_wcnt[8][256];
+    __shared__ uint32_t sm_prefix;
+    __shared__ int32_t  sm_rem_k;
+    __shared__ float    sm_fbuf[8];
+
+    const uint32_t chosen0 = st->chosen0;
+    const uint32_t bin_cnt = st->bin_cnt;
+    const float m = cm.m;
+    const float * cands = fb_cands_ptr(tile_cs, rc);
+
+    if (tid == 0) {
+        sm_prefix = chosen0 << 21;
+        sm_rem_k = st->rem_k;
+    }
+    __syncthreads();
+
+    // 3-pass exact radix over remaining 21 bits: [20..13] (8b), [12..5] (8b), [4..0] (5b)
+    const int shifts[3]   = {13, 5, 0};
+    const uint32_t masks[3] = {~0u << 21, ~0u << 13, ~0u << 5};
+    const uint32_t bmasks[3] = {255u, 255u, 31u};
+    const int max_bins[3] = {255, 255, 31};
+
+    if (bin_cnt <= DFLASH_FB_MAX_CANDS) {
+        const int n = min(static_cast<int>(st->cand_cnt), DFLASH_FB_MAX_CANDS);
+        for (int pass = 0; pass < 3; ++pass) {
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sm_wcnt[w][tid] = 0u;
+            __syncthreads();
+            const uint32_t cur_pref = sm_prefix;
+            const int sh = shifts[pass];
+            const uint32_t mk = masks[pass];
+            const uint32_t bm = bmasks[pass];
+            uint32_t * my_cnt = sm_wcnt[warp];
+            for (int i = tid; i < n; i += 256) {
+                const uint32_t o = float_to_ordered_u32(cands[i]);
+                if ((o & mk) == cur_pref) atomicAdd(&my_cnt[(o >> sh) & bm], 1u);
+            }
+            __syncthreads();
+            const uint32_t btot = sm_wcnt[0][tid] + sm_wcnt[1][tid] + sm_wcnt[2][tid] + sm_wcnt[3][tid]
+                                + sm_wcnt[4][tid] + sm_wcnt[5][tid] + sm_wcnt[6][tid] + sm_wcnt[7][tid];
+            __syncthreads();
+            sm_wcnt[0][tid] = btot;
+            __syncthreads();
+            if (tid == 0) {
+                int rem = sm_rem_k;
+                uint32_t chosen = 0u;
+                for (int bin = max_bins[pass]; bin >= 0; --bin) {
+                    const int c = static_cast<int>(sm_wcnt[0][bin]);
+                    if (c >= rem) { chosen = static_cast<uint32_t>(bin); break; }
+                    rem -= c;
+                }
+                sm_prefix = cur_pref | (chosen << sh);
+                sm_rem_k = rem;
+            }
+            __syncthreads();
+        }
+        const float pivot_k = ordered_u32_to_float(sm_prefix);
+        float z_eq = 0.0f;
+        for (int i = tid; i < n; i += 256) {
+            const float sc = cands[i];
+            if (sc >= pivot_k) z_eq += __expf(sc - m);
+        }
+        z_eq = warp_reduce_sum_f32(z_eq);
+        if (lane == 0) sm_fbuf[warp] = z_eq;
+        __syncthreads();
+        if (warp == 0) {
+            float s = warp_reduce_sum_f32((lane < 8) ? sm_fbuf[lane] : 0.0f);
+            if (lane == 0) sm_fbuf[0] = st->z_gt + s;
+        }
+        __syncthreads();
+    } else {
+        // Rare pathological case: >4096 tokens inside one 11-bit score bin
+        for (int pass = 0; pass < 3; ++pass) {
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sm_wcnt[w][tid] = 0u;
+            __syncthreads();
+            const uint32_t cur_pref = sm_prefix;
+            const int sh = shifts[pass];
+            const uint32_t mk = masks[pass];
+            const uint32_t bm = bmasks[pass];
+            uint32_t * my_cnt = sm_wcnt[warp];
+            for (int i = tid; i < V; i += 256) {
+                const float sc = eval_dflash_target_score(
+                    lrow, hist_row, gmask_row, drafts_row, col, i, V, temp, rep, pres, freq, neutral, gram_en
+                );
+                if (sc > -1e38f) {
+                    const uint32_t o = float_to_ordered_u32(sc);
+                    if ((o & mk) == cur_pref) atomicAdd(&my_cnt[(o >> sh) & bm], 1u);
+                }
+            }
+            __syncthreads();
+            const uint32_t btot = sm_wcnt[0][tid] + sm_wcnt[1][tid] + sm_wcnt[2][tid] + sm_wcnt[3][tid]
+                                + sm_wcnt[4][tid] + sm_wcnt[5][tid] + sm_wcnt[6][tid] + sm_wcnt[7][tid];
+            __syncthreads();
+            sm_wcnt[0][tid] = btot;
+            __syncthreads();
+            if (tid == 0) {
+                int rem = sm_rem_k;
+                uint32_t chosen = 0u;
+                for (int bin = max_bins[pass]; bin >= 0; --bin) {
+                    const int c = static_cast<int>(sm_wcnt[0][bin]);
+                    if (c >= rem) { chosen = static_cast<uint32_t>(bin); break; }
+                    rem -= c;
+                }
+                sm_prefix = cur_pref | (chosen << sh);
+                sm_rem_k = rem;
+            }
+            __syncthreads();
+        }
+        const float pivot_k = ordered_u32_to_float(sm_prefix);
+        float z_loc = 0.0f;
+        for (int i = tid; i < V; i += 256) {
+            const float sc = eval_dflash_target_score(
+                lrow, hist_row, gmask_row, drafts_row, col, i, V, temp, rep, pres, freq, neutral, gram_en
+            );
+            if (sc > -1e38f && sc >= pivot_k) z_loc += __expf(sc - m);
+        }
+        z_loc = warp_reduce_sum_f32(z_loc);
+        if (lane == 0) sm_fbuf[warp] = z_loc;
+        __syncthreads();
+        if (warp == 0) {
+            float s = warp_reduce_sum_f32((lane < 8) ? sm_fbuf[lane] : 0.0f);
+            if (lane == 0) sm_fbuf[0] = s;
+        }
+        __syncthreads();
+    }
+
+    const float pivot_k = ordered_u32_to_float(sm_prefix);
+    const float z_k = sm_fbuf[0];
+    const bool z_ok = (z_k > 0.0f) && is_finite_bits(z_k);
+    const float inv_zk = z_ok ? (1.0f / z_k) : 0.0f;
+    const bool inv_ok = z_ok && (inv_zk > 0.0f) && is_finite_bits(inv_zk);
+    const bool trivial_p = inv_ok && (tp >= 1.0f) && (mp <= 0.0f);
+
+    if (tid == 0) {
+        cm.pivot_k = pivot_k;
+        cm.inv_zk = inv_ok ? inv_zk : 0.0f;
+        st->z_k = z_k;
+        st->need_tk = 0u;
+        if (!inv_ok) {
+            cm.col_valid = 0u; cm.col_ok = 0u; st->p_done = 1u;
+        } else if (trivial_p) {
+            cm.eff_pivot_p = 0.0f; cm.inv_final = inv_zk; cm.col_ok = 1u; st->p_done = 1u;
+        } else {
+            st->p_done = 0u; st->s_minp = 0.0f; st->sum_gt = 0.0f; st->rem_p = tp;
+        }
+        col_meta[rc] = cm;
+    }
+    __syncthreads();
+    if (inv_ok && !trivial_p) {
+        uint32_t * h = reinterpret_cast<uint32_t *>(tile_cs + (int64_t)rc * (DFLASH_TILES * DFLASH_MAX_SUP));
+        for (int i = tid; i < DFLASH_TILES * DFLASH_MAX_SUP; i += 256) h[i] = 0u;
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void sm87_dflash_fb_p_hist0_kernel(
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const int64_t * __restrict__ drafts,
+    const int32_t * __restrict__ slots,
+    const DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int64_t hist_stride,
+    const int64_t mask_stride,
+    const int32_t capacity,
+    const int32_t W,
+    const int32_t V
+) {
+    const int rc = blockIdx.y;
+    const DFlashColMeta cm = col_meta[rc];
+    if (cm.use_sparse != 0u || cm.col_valid == 0u) return;
+    DFlashFBColState * st = fb_col_state_ptr(tile_cid, rc);
+    if (st->p_done != 0u) return;
+
+    const int blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = rc / W;
+    const int col = rc - row * W;
+    const int32_t sl = __ldg(slots + row);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+
+    const float temp = __ldg(params + safe * 6 + 0);
+    const float tp   = __ldg(params + safe * 6 + 1);
+    const float mp   = __ldg(params + safe * 6 + 2);
+    const float rep  = __ldg(params + safe * 6 + 3);
+    const float pres = __ldg(params + safe * 6 + 4);
+    const float freq = __ldg(params + safe * 6 + 5);
+    const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
+    const bool gram_en = (__ldg(gram_enabled + safe) != 0);
+    const bool do_topp = (tp < 1.0f);
+
+    const __nv_bfloat16 * lrow = logits_bw + (int64_t)rc * V;
+    const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
+    const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
+    const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)row * (W - 1)) : nullptr;
+
+    __shared__ float    sm_mass[DFLASH_FB_BINS];
+    __shared__ uint32_t sm_cnt[DFLASH_FB_BINS];
+    __shared__ float    sm_f[8];
+
+    if (do_topp) {
+        for (int i = tid; i < DFLASH_FB_BINS; i += 256) {
+            sm_mass[i] = 0.0f;
+            sm_cnt[i] = 0u;
+        }
+        __syncthreads();
+    }
+
+    const float m = cm.m;
+    const float inv_zk = cm.inv_zk;
+    const float pivot_k = cm.pivot_k;
+    const float min_p_thresh = inv_zk * mp;
+
+    const int tile_stride = (V + DFLASH_FB_TILES - 1) / DFLASH_FB_TILES;
+    const int v_start = blk * tile_stride;
+    const int v_end   = min(V, v_start + tile_stride);
+
+    float s_minp_loc = 0.0f;
+    for (int i = v_start + tid; i < v_end; i += 256) {
+        const float sc = eval_dflash_target_score(
+            lrow, hist_row, gmask_row, drafts_row, col, i, V, temp, rep, pres, freq, neutral, gram_en
+        );
+        if (sc > -1e38f && sc >= pivot_k) {
+            const float p = __expf(sc - m) * inv_zk;
+            if (p > 0.0f) {
+                if (p >= min_p_thresh) s_minp_loc += p;
+                if (do_topp) {
+                    const uint32_t u = (p >= 2.0f) ? 0x3FFFFFFFu : __float_as_uint(p);
+                    const uint32_t bin = u >> 19;
+                    atomicAdd(&sm_mass[bin], p);
+                    atomicAdd(&sm_cnt[bin], 1u);
+                }
+            }
+        }
+    }
+
+    s_minp_loc = warp_reduce_sum_f32(s_minp_loc);
+    if (lane == 0) sm_f[warp] = s_minp_loc;
+    __syncthreads();
+    if (warp == 0) {
+        float s = warp_reduce_sum_f32((lane < 8) ? sm_f[lane] : 0.0f);
+        if (lane == 0 && s > 0.0f) atomicAdd(&st->s_minp, s);
+    }
+
+    if (do_topp) {
+        float * g_mass = fb_hist_f32_ptr(tile_cs, rc);
+        uint32_t * g_cnt = fb_hist_u32_ptr(tile_cs, rc);
+        for (int i = tid; i < DFLASH_FB_BINS; i += 256) {
+            const uint32_t c = sm_cnt[i];
+            if (c != 0u) {
+                atomicAdd(&g_cnt[i], c);
+                atomicAdd(&g_mass[i], sm_mass[i]);
+            }
+        }
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void sm87_dflash_fb_p_red0_kernel(
+    const int32_t * __restrict__ slots,
+    const float * __restrict__ params,
+    DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int32_t capacity,
+    const int32_t W
+) {
+    const int rc = blockIdx.x;
+    DFlashColMeta cm = col_meta[rc];
+    if (cm.use_sparse != 0u || cm.col_valid == 0u) return;
+    DFlashFBColState * st = fb_col_state_ptr(tile_cid, rc);
+    if (st->p_done != 0u) return;
+
+    const int tid = threadIdx.x;
+    const int row = rc / W;
+    const int32_t sl = __ldg(slots + row);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+    const float tp = __ldg(params + safe * 6 + 1);
+    const float mp = __ldg(params + safe * 6 + 2);
+    const float min_p_thresh = cm.inv_zk * mp;
+
+    if (tp >= 1.0f) {
+        if (tid == 0) {
+            fb_finalize_col_p(cm, st, min_p_thresh, st->s_minp);
+            col_meta[rc] = cm;
+        }
+        return;
+    }
+
+    __shared__ float    sm_mass[DFLASH_FB_BINS];
+    __shared__ uint32_t sm_cnt[DFLASH_FB_BINS];
+    __shared__ float    sm_grp[256];
+
+    const float * g_mass = fb_hist_f32_ptr(tile_cs, rc);
+    const uint32_t * g_cnt = fb_hist_u32_ptr(tile_cs, rc);
+    float gsum = 0.0f;
+    const int base = tid * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float mv = g_mass[base + j];
+        sm_mass[base + j] = mv;
+        sm_cnt[base + j] = g_cnt[base + j];
+        gsum += mv;
+    }
+    sm_grp[tid] = gsum;
+    __syncthreads();
+
+    if (tid == 0) {
+        float rem = tp;
+        float sum_gt = 0.0f;
+        int chosen_grp = -1;
+        for (int g = 255; g >= 0; --g) {
+            const float gm = sm_grp[g];
+            if (gm >= rem) { chosen_grp = g; break; }
+            rem -= gm;
+            sum_gt += gm;
+        }
+        if (chosen_grp < 0) {
+            fb_finalize_col_p(cm, st, min_p_thresh, st->s_minp);
+            col_meta[rc] = cm;
+            return;
+        }
+        uint32_t chosen = 0u;
+        bool found = false;
+        for (int j = 7; j >= 0; --j) {
+            const int bin = chosen_grp * 8 + j;
+            const float bm = sm_mass[bin];
+            if (bm >= rem) { chosen = static_cast<uint32_t>(bin); found = true; break; }
+            rem -= bm;
+            sum_gt += bm;
+        }
+        if (!found) {
+            // Tiny FP32 sum_grp vs per-bin rounding: pick lowest non-empty bin in chosen_grp
+            for (int j = 0; j < 8; ++j) {
+                const int bin = chosen_grp * 8 + j;
+                if (sm_cnt[bin] > 0u) { chosen = static_cast<uint32_t>(bin); found = true; break; }
+            }
+            if (!found) {
+                fb_finalize_col_p(cm, st, min_p_thresh, st->s_minp);
+                col_meta[rc] = cm;
+                return;
+            }
+        }
+        const float p_lo = __uint_as_float(chosen << 19);
+        const float p_hi = __uint_as_float(((chosen + 1u) << 19) - 1u);
+        if (min_p_thresh >= p_hi) {
+            // min_p strictly dominates top_p: s_minp is already exact!
+            fb_finalize_col_p(cm, st, min_p_thresh, st->s_minp);
+            col_meta[rc] = cm;
+            return;
+        }
+        const float zk = st->z_k;
+        const float lo_arg = p_lo * zk;
+        const float hi_arg = p_hi * zk;
+        st->chosen0 = chosen;
+        st->rem_p = fmaxf(rem, 0.0f);
+        st->sum_gt = sum_gt;
+        st->bin_cnt = sm_cnt[chosen];
+        st->cand_cnt = 0u;
+        st->sc_lo = (lo_arg > 1e-38f) ? (cm.m + logf(lo_arg) - 0.1f) : -INFINITY;
+        st->sc_hi = (hi_arg > 1e-38f && is_finite_bits(hi_arg)) ? (cm.m + logf(hi_arg) + 0.1f) : INFINITY;
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void sm87_dflash_fb_p_collect_kernel(
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const int64_t * __restrict__ drafts,
+    const int32_t * __restrict__ slots,
+    const DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int64_t hist_stride,
+    const int64_t mask_stride,
+    const int32_t capacity,
+    const int32_t W,
+    const int32_t V
+) {
+    const int rc = blockIdx.y;
+    const DFlashColMeta cm = col_meta[rc];
+    if (cm.use_sparse != 0u || cm.col_valid == 0u) return;
+    DFlashFBColState * st = fb_col_state_ptr(tile_cid, rc);
+    if (st->p_done != 0u || st->bin_cnt > DFLASH_FB_MAX_CANDS) return;
+
+    const int blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int row = rc / W;
+    const int col = rc - row * W;
+    const int32_t sl = __ldg(slots + row);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+
+    const float temp = __ldg(params + safe * 6 + 0);
+    const float rep  = __ldg(params + safe * 6 + 3);
+    const float pres = __ldg(params + safe * 6 + 4);
+    const float freq = __ldg(params + safe * 6 + 5);
+    const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
+    const bool gram_en = (__ldg(gram_enabled + safe) != 0);
+
+    const __nv_bfloat16 * lrow = logits_bw + (int64_t)rc * V;
+    const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
+    const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
+    const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)row * (W - 1)) : nullptr;
+
+    const float m = cm.m;
+    const float inv_zk = cm.inv_zk;
+    const float pivot_k = cm.pivot_k;
+    const float sc_lo = fmaxf(pivot_k, st->sc_lo);
+    const float sc_hi = st->sc_hi;
+    const uint32_t chosen0 = st->chosen0;
+    float * cands = fb_cands_ptr(tile_cs, rc);
+
+    const int tile_stride = (V + DFLASH_FB_TILES - 1) / DFLASH_FB_TILES;
+    const int v_start = blk * tile_stride;
+    const int v_end   = min(V, v_start + tile_stride);
+
+    for (int i = v_start + tid; i < v_end; i += 256) {
+        const float sc = eval_dflash_target_score(
+            lrow, hist_row, gmask_row, drafts_row, col, i, V, temp, rep, pres, freq, neutral, gram_en
+        );
+        if (sc > -1e38f && sc >= sc_lo && sc <= sc_hi) {
+            const float p = __expf(sc - m) * inv_zk;
+            if (p > 0.0f) {
+                const uint32_t u = (p >= 2.0f) ? 0x3FFFFFFFu : __float_as_uint(p);
+                if ((u >> 19) == chosen0) {
+                    const uint32_t pos = atomicAdd(&st->cand_cnt, 1u);
+                    if (pos < DFLASH_FB_MAX_CANDS) cands[pos] = p;
+                }
+            }
+        }
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void sm87_dflash_fb_p_red1_kernel(
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const int64_t * __restrict__ drafts,
+    const int32_t * __restrict__ slots,
+    DFlashColMeta * __restrict__ col_meta,
+    float * __restrict__ tile_cs,
+    int32_t * __restrict__ tile_cid,
+    const int64_t hist_stride,
+    const int64_t mask_stride,
+    const int32_t capacity,
+    const int32_t W,
+    const int32_t V
+) {
+    const int rc = blockIdx.x;
+    DFlashColMeta cm = col_meta[rc];
+    if (cm.use_sparse != 0u || cm.col_valid == 0u) return;
+    DFlashFBColState * st = fb_col_state_ptr(tile_cid, rc);
+    if (st->p_done != 0u) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = rc / W;
+    const int col = rc - row * W;
+    const int32_t sl = __ldg(slots + row);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+
+    const float temp = __ldg(params + safe * 6 + 0);
+    const float mp   = __ldg(params + safe * 6 + 2);
+    const float rep  = __ldg(params + safe * 6 + 3);
+    const float pres = __ldg(params + safe * 6 + 4);
+    const float freq = __ldg(params + safe * 6 + 5);
+    const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
+    const bool gram_en = (__ldg(gram_enabled + safe) != 0);
+
+    const __nv_bfloat16 * lrow = logits_bw + (int64_t)rc * V;
+    const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
+    const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
+    const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)row * (W - 1)) : nullptr;
+
+    __shared__ float    sm_wmass[8][256];
+    __shared__ uint32_t sm_prefix;
+    __shared__ float    sm_rem_p;
+    __shared__ int      sm_stop;
+    __shared__ float    sm_fbuf[8];
+
+    const uint32_t chosen0 = st->chosen0;
+    const uint32_t bin_cnt = st->bin_cnt;
+    const float m = cm.m;
+    const float inv_zk = cm.inv_zk;
+    const float pivot_k = cm.pivot_k;
+    const float min_p_thresh = inv_zk * mp;
+    const float * cands = fb_cands_ptr(tile_cs, rc);
+
+    if (tid == 0) {
+        sm_prefix = chosen0 << 19;
+        sm_rem_p = st->rem_p;
+        sm_stop = 0;
+    }
+    __syncthreads();
+
+    // 3-pass exact radix over remaining 19 bits: [18..11] (8b), [10..3] (8b), [2..0] (3b)
+    const int shifts[3]      = {11, 3, 0};
+    const uint32_t masks[3]  = {~0u << 19, ~0u << 11, ~0u << 3};
+    const uint32_t bmasks[3] = {255u, 255u, 7u};
+    const int max_bins[3]    = {255, 255, 7};
+
+    if (bin_cnt <= DFLASH_FB_MAX_CANDS) {
+        const int n = min(static_cast<int>(st->cand_cnt), DFLASH_FB_MAX_CANDS);
+        for (int pass = 0; pass < 3; ++pass) {
+            if (sm_stop != 0) break;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sm_wmass[w][tid] = 0.0f;
+            __syncthreads();
+            const uint32_t cur_pref = sm_prefix;
+            const int sh = shifts[pass];
+            const uint32_t mk = masks[pass];
+            const uint32_t bm = bmasks[pass];
+            float * my_mass = sm_wmass[warp];
+            for (int i = tid; i < n; i += 256) {
+                const float p = cands[i];
+                const uint32_t u = (p >= 2.0f) ? 0x3FFFFFFFu : __float_as_uint(p);
+                if ((u & mk) == cur_pref) atomicAdd(&my_mass[(u >> sh) & bm], p);
+            }
+            __syncthreads();
+            const float btot = sm_wmass[0][tid] + sm_wmass[1][tid] + sm_wmass[2][tid] + sm_wmass[3][tid]
+                             + sm_wmass[4][tid] + sm_wmass[5][tid] + sm_wmass[6][tid] + sm_wmass[7][tid];
+            __syncthreads();
+            sm_wmass[0][tid] = btot;
+            __syncthreads();
+            if (tid == 0) {
+                float rem = sm_rem_p;
+                uint32_t chosen = 0u;
+                bool found = false;
+                for (int bin = max_bins[pass]; bin >= 0; --bin) {
+                    const float mv = sm_wmass[0][bin];
+                    if (mv >= rem) { chosen = static_cast<uint32_t>(bin); found = true; break; }
+                    rem -= mv;
+                }
+                if (found) {
+                    sm_prefix = cur_pref | (chosen << sh);
+                    sm_rem_p = rem;
+                } else {
+                    sm_stop = 1;
+                }
+            }
+            __syncthreads();
+        }
+        const float pivot_p = __uint_as_float(sm_prefix);
+        const float eff_pivot_p = fmaxf(pivot_p, min_p_thresh);
+        if (eff_pivot_p > pivot_p) {
+            if (tid == 0) {
+                fb_finalize_col_p(cm, st, eff_pivot_p, st->s_minp);
+                col_meta[rc] = cm;
+            }
+            return;
+        }
+        float s_bin = 0.0f;
+        for (int i = tid; i < n; i += 256) {
+            const float p = cands[i];
+            if (p >= eff_pivot_p) s_bin += p;
+        }
+        s_bin = warp_reduce_sum_f32(s_bin);
+        if (lane == 0) sm_fbuf[warp] = s_bin;
+        __syncthreads();
+        if (warp == 0) {
+            float s = warp_reduce_sum_f32((lane < 8) ? sm_fbuf[lane] : 0.0f);
+            if (lane == 0) {
+                fb_finalize_col_p(cm, st, eff_pivot_p, st->sum_gt + s);
+                col_meta[rc] = cm;
+            }
+        }
+    } else {
+        // Rare pathological case: >4096 tokens inside one 11-bit prob bin
+        const float sc_lo = fmaxf(pivot_k, st->sc_lo);
+        const float sc_hi = st->sc_hi;
+        for (int pass = 0; pass < 3; ++pass) {
+            if (sm_stop != 0) break;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sm_wmass[w][tid] = 0.0f;
+            __syncthreads();
+            const uint32_t cur_pref = sm_prefix;
+            const int sh = shifts[pass];
+            const uint32_t mk = masks[pass];
+            const uint32_t bm = bmasks[pass];
+            float * my_mass = sm_wmass[warp];
+            for (int i = tid; i < V; i += 256) {
+                const float sc = eval_dflash_target_score(
+                    lrow, hist_row, gmask_row, drafts_row, col, i, V, temp, rep, pres, freq, neutral, gram_en
+                );
+                if (sc > -1e38f && sc >= sc_lo && sc <= sc_hi) {
+                    const float p = __expf(sc - m) * inv_zk;
+                    if (p > 0.0f) {
+                        const uint32_t u = (p >= 2.0f) ? 0x3FFFFFFFu : __float_as_uint(p);
+                        if ((u & mk) == cur_pref) atomicAdd(&my_mass[(u >> sh) & bm], p);
+                    }
+                }
+            }
+            __syncthreads();
+            const float btot = sm_wmass[0][tid] + sm_wmass[1][tid] + sm_wmass[2][tid] + sm_wmass[3][tid]
+                             + sm_wmass[4][tid] + sm_wmass[5][tid] + sm_wmass[6][tid] + sm_wmass[7][tid];
+            __syncthreads();
+            sm_wmass[0][tid] = btot;
+            __syncthreads();
+            if (tid == 0) {
+                float rem = sm_rem_p;
+                uint32_t chosen = 0u;
+                bool found = false;
+                for (int bin = max_bins[pass]; bin >= 0; --bin) {
+                    const float mv = sm_wmass[0][bin];
+                    if (mv >= rem) { chosen = static_cast<uint32_t>(bin); found = true; break; }
+                    rem -= mv;
+                }
+                if (found) {
+                    sm_prefix = cur_pref | (chosen << sh);
+                    sm_rem_p = rem;
+                } else {
+                    sm_stop = 1;
+                }
+            }
+            __syncthreads();
+        }
+        const float pivot_p = __uint_as_float(sm_prefix);
+        const float eff_pivot_p = fmaxf(pivot_p, min_p_thresh);
+        if (eff_pivot_p > pivot_p) {
+            if (tid == 0) {
+                fb_finalize_col_p(cm, st, eff_pivot_p, st->s_minp);
+                col_meta[rc] = cm;
+            }
+            return;
+        }
+        float s_bin = 0.0f;
+        for (int i = tid; i < V; i += 256) {
+            const float sc = eval_dflash_target_score(
+                lrow, hist_row, gmask_row, drafts_row, col, i, V, temp, rep, pres, freq, neutral, gram_en
+            );
+            if (sc > -1e38f && sc >= sc_lo && sc <= sc_hi) {
+                const float p = __expf(sc - m) * inv_zk;
+                if (p > 0.0f) {
+                    const uint32_t u = (p >= 2.0f) ? 0x3FFFFFFFu : __float_as_uint(p);
+                    if ((u >> 19) == chosen0 && p >= eff_pivot_p) s_bin += p;
+                }
+            }
+        }
+        s_bin = warp_reduce_sum_f32(s_bin);
+        if (lane == 0) sm_fbuf[warp] = s_bin;
+        __syncthreads();
+        if (warp == 0) {
+            float s = warp_reduce_sum_f32((lane < 8) ? sm_fbuf[lane] : 0.0f);
+            if (lane == 0) {
+                fb_finalize_col_p(cm, st, eff_pivot_p, st->sum_gt + s);
+                col_meta[rc] = cm;
+            }
+        }
+    }
+}
+
+__launch_bounds__(64, 8)
+__global__ void sm87_dflash_fb_chain_kernel(
+    const int32_t * __restrict__ need_fallback,
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const DFlashColMeta * __restrict__ col_meta,
+    const int64_t * __restrict__ draft_sup_ids,
+    const float * __restrict__ draft_sup_probs,
+    const int64_t * __restrict__ drafts,
+    const uint8_t * __restrict__ draft_valid,
+    const int32_t * __restrict__ slots,
+    const int64_t * __restrict__ generations,
+    const int32_t * __restrict__ live_rows,
+    const int64_t * __restrict__ req_gen,
+    const int32_t * __restrict__ req_status,
+    const uint64_t * __restrict__ req_seed,
+    const int64_t * __restrict__ rng_gen,
+    const int64_t * __restrict__ rng_off,
+    const int32_t * __restrict__ token_limits,
+    int32_t * __restrict__ tile_cid,
+    int64_t * __restrict__ out_token_ids,
+    int32_t * __restrict__ out_proposed_count,
+    int32_t * __restrict__ out_accepted_drafts,
+    int32_t * __restrict__ out_offered_drafts,
+    uint8_t * __restrict__ out_valid,
+    int64_t * __restrict__ out_rng_increment,
+    float * __restrict__ out_survival,
     const int64_t hist_stride,
     const int64_t mask_stride,
     const int32_t capacity,
@@ -1103,9 +2176,7 @@ __global__ void sm87_dflash_dense_fallback_verify_kernel(
     const int b = blockIdx.x;
     if (__ldg(need_fallback + b) == 0) return;
 
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
+    const int tid = threadIdx.x; // 0..63
     const int lim = __ldg(token_limits + b);
     const int eff_lim = min(W, max(0, lim));
     const int num_drafts = W - 1;
@@ -1114,231 +2185,40 @@ __global__ void sm87_dflash_dense_fallback_verify_kernel(
     const int32_t slot = __ldg(slots + b);
     const int32_t safe = (slot < 0) ? 0 : ((slot >= capacity) ? (capacity - 1) : slot);
     const float temp = __ldg(params + safe * 6 + 0);
-    const float tp   = __ldg(params + safe * 6 + 1);
-    const float mp   = __ldg(params + safe * 6 + 2);
     const float rep  = __ldg(params + safe * 6 + 3);
     const float pres = __ldg(params + safe * 6 + 4);
     const float freq = __ldg(params + safe * 6 + 5);
     const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
     const bool gram_en = (__ldg(gram_enabled + safe) != 0);
-    const int tk_raw = __ldg(top_k + safe);
-    const int tk = (tk_raw > 0 && tk_raw < V) ? tk_raw : V;
 
     const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
     const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
     const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)b * num_drafts) : nullptr;
 
-    union SharedFB {
-        uint32_t cnt[8][256];
-        float    mass[8][256];
-    };
-    __shared__ SharedFB sm_h;
-    __shared__ uint32_t sm_prefix;
-    __shared__ int32_t  sm_rem_k;
-    __shared__ float    sm_rem_p;
-    __shared__ float    sm_fbuf[8];
-    __shared__ int      sm_ibuf[8];
-    __shared__ int32_t  sm_did[16][64];
-    __shared__ float    sm_dp[16][64];
-    __shared__ uint8_t  sm_downer[16][64];
-    __shared__ uint8_t  sm_dcol_ok[16];
-    __shared__ int      sm_pos;
-    __shared__ float    sm_u_res;
-    __shared__ int      sm_sampled_id;
-    __shared__ int      sm_last_valid_id;
-    __shared__ float    sm_run_sum;
-    __shared__ float    sm_tile_r[256];
+    __shared__ int32_t sm_did[16][64];
+    __shared__ float   sm_dp[16][64];
+    __shared__ uint8_t sm_downer[16][64];
+    __shared__ uint8_t sm_dcol_ok[16];
 
-    // 1) Resolve any non-sparse active target columns via warp-privatized radix
-    for (int c = 0; c < eff_lim; ++c) {
-        DFlashColMeta cm = col_meta[b * W + c];
-        if (cm.use_sparse != 0u || cm.col_valid == 0u) continue;
-        const __nv_bfloat16 * lrow = logits_bw + (int64_t)(b * W + c) * V;
-        const float m = cm.m;
-
-        float pivot_k = -INFINITY;
-        if (tk < V) {
-            if (tid == 0) { sm_prefix = 0u; sm_rem_k = tk; }
-            __syncthreads();
-            for (int pass = 0; pass < 4; ++pass) {
-                const int shift = 24 - pass * 8;
-                const uint32_t mask = (pass == 0) ? 0u : (~0u << (32 - pass * 8));
-#pragma unroll
-                for (int w = 0; w < 8; ++w) sm_h.cnt[w][tid] = 0u;
-                __syncthreads();
-                const uint32_t cur_pref = sm_prefix;
-                uint32_t * my_cnt = sm_h.cnt[warp];
-                for (int i = tid; i < V; i += 256) {
-                    const float sc = eval_dflash_target_score(lrow, hist_row, gmask_row, drafts_row, c, i, V, temp, rep, pres, freq, neutral, gram_en);
-                    if (sc > -1e38f) {
-                        const uint32_t o = float_to_ordered_u32(sc);
-                        if ((o & mask) == cur_pref) atomicAdd(&my_cnt[(o >> shift) & 255u], 1u);
-                    }
-                }
-                __syncthreads();
-                const uint32_t btot = sm_h.cnt[0][tid] + sm_h.cnt[1][tid] + sm_h.cnt[2][tid] + sm_h.cnt[3][tid]
-                                    + sm_h.cnt[4][tid] + sm_h.cnt[5][tid] + sm_h.cnt[6][tid] + sm_h.cnt[7][tid];
-                __syncthreads();
-                sm_h.cnt[0][tid] = btot;
-                __syncthreads();
-                if (tid == 0) {
-                    int rem = sm_rem_k;
-                    uint32_t chosen = 0u;
-                    for (int bin = 255; bin >= 0; --bin) {
-                        const int cv = static_cast<int>(sm_h.cnt[0][bin]);
-                        if (cv >= rem) { chosen = static_cast<uint32_t>(bin); break; }
-                        rem -= cv;
-                    }
-                    sm_prefix = cur_pref | (chosen << shift);
-                    sm_rem_k = rem;
-                }
-                __syncthreads();
-            }
-            pivot_k = ordered_u32_to_float(sm_prefix);
-        }
-
-        float lzk = 0.0f;
-        for (int i = tid; i < V; i += 256) {
-            const float sc = eval_dflash_target_score(lrow, hist_row, gmask_row, drafts_row, c, i, V, temp, rep, pres, freq, neutral, gram_en);
-            if (sc > -1e38f && sc >= pivot_k) lzk += __expf(sc - m);
-        }
-        lzk = warp_reduce_sum_f32(lzk);
-        if (lane == 0) sm_fbuf[warp] = lzk;
-        __syncthreads();
-        if (warp == 0) {
-            float s = warp_reduce_sum_f32((lane < 8) ? sm_fbuf[lane] : 0.0f);
-            if (lane == 0) sm_fbuf[0] = s;
-        }
-        __syncthreads();
-        const float z_k = sm_fbuf[0];
-        if (!(z_k > 0.0f) || !is_finite_bits(z_k)) {
-            if (tid == 0) { cm.col_valid = 0u; cm.col_ok = 0u; col_meta[b * W + c] = cm; }
-            __syncthreads();
-            continue;
-        }
-        const float inv_zk = 1.0f / z_k;
-
-        float pivot_p = 0.0f;
-        if (tp < 1.0f) {
-            if (tid == 0) { sm_prefix = 0u; sm_rem_p = tp; }
-            __syncthreads();
-            for (int pass = 0; pass < 4; ++pass) {
-                const int shift = 24 - pass * 8;
-                const uint32_t mask = (pass == 0) ? 0u : (~0u << (32 - pass * 8));
-#pragma unroll
-                for (int w = 0; w < 8; ++w) sm_h.mass[w][tid] = 0.0f;
-                __syncthreads();
-                const uint32_t cur_pref = sm_prefix;
-                float * my_mass = sm_h.mass[warp];
-                for (int i = tid; i < V; i += 256) {
-                    const float sc = eval_dflash_target_score(lrow, hist_row, gmask_row, drafts_row, c, i, V, temp, rep, pres, freq, neutral, gram_en);
-                    if (sc > -1e38f && sc >= pivot_k) {
-                        const float p = __expf(sc - m) * inv_zk;
-                        const uint32_t o = float_to_ordered_u32(p);
-                        if ((o & mask) == cur_pref) atomicAdd(&my_mass[(o >> shift) & 255u], p);
-                    }
-                }
-                __syncthreads();
-                const float bm_tot = sm_h.mass[0][tid] + sm_h.mass[1][tid] + sm_h.mass[2][tid] + sm_h.mass[3][tid]
-                                   + sm_h.mass[4][tid] + sm_h.mass[5][tid] + sm_h.mass[6][tid] + sm_h.mass[7][tid];
-                __syncthreads();
-                sm_h.mass[0][tid] = bm_tot;
-                __syncthreads();
-                if (tid == 0) {
-                    float rem = sm_rem_p;
-                    uint32_t chosen = 0u;
-                    for (int bin = 255; bin >= 0; --bin) {
-                        const float bm = sm_h.mass[0][bin];
-                        if (bm >= rem) { chosen = static_cast<uint32_t>(bin); break; }
-                        rem -= bm;
-                    }
-                    sm_prefix = cur_pref | (chosen << shift);
-                    sm_rem_p = rem;
-                }
-                __syncthreads();
-            }
-            pivot_p = ordered_u32_to_float(sm_prefix);
-        }
-
-        const float eff_pivot_p = fmaxf(pivot_p, inv_zk * mp);
-        float lzf = 0.0f;
-        for (int i = tid; i < V; i += 256) {
-            const float sc = eval_dflash_target_score(lrow, hist_row, gmask_row, drafts_row, c, i, V, temp, rep, pres, freq, neutral, gram_en);
-            if (sc > -1e38f && sc >= pivot_k) {
-                const float p = __expf(sc - m) * inv_zk;
-                if (p > 0.0f && p >= eff_pivot_p) lzf += p;
-            }
-        }
-        lzf = warp_reduce_sum_f32(lzf);
-        if (lane == 0) sm_fbuf[warp] = lzf;
-        __syncthreads();
-        if (warp == 0) {
-            float s = warp_reduce_sum_f32((lane < 8) ? sm_fbuf[lane] : 0.0f);
-            if (lane == 0) sm_fbuf[0] = s;
-        }
-        __syncthreads();
-        const float s_fin = sm_fbuf[0];
-        if (!(s_fin > 0.0f) || !is_finite_bits(s_fin)) {
-            if (tid == 0) { cm.col_valid = 0u; cm.col_ok = 0u; col_meta[b * W + c] = cm; }
-            __syncthreads();
-            continue;
-        }
-        const float inv_final = inv_zk / s_fin;
-
-        // Check col_ok (sum_q ~= 1.0)
-        float lsum_q = 0.0f;
-        int lok = 1;
-        for (int i = tid; i < V; i += 256) {
-            const float sc = eval_dflash_target_score(lrow, hist_row, gmask_row, drafts_row, c, i, V, temp, rep, pres, freq, neutral, gram_en);
-            float q = 0.0f;
-            if (sc > -1e38f && sc >= pivot_k) {
-                const float e = __expf(sc - m);
-                const float p = e * inv_zk;
-                if (p > 0.0f && p >= eff_pivot_p) q = e * inv_final;
-            }
-            if (!(q >= 0.0f && is_finite_bits(q))) lok = 0;
-            lsum_q += q;
-        }
-        lsum_q = warp_reduce_sum_f32(lsum_q);
-        lok = (__ballot_sync(0xFFFFFFFFu, lok == 0) == 0u) ? 1 : 0;
-        if (lane == 0) { sm_fbuf[warp] = lsum_q; sm_ibuf[warp] = lok; }
-        __syncthreads();
-        if (warp == 0) {
-            float sq = warp_reduce_sum_f32((lane < 8) ? sm_fbuf[lane] : 0.0f);
-            int ao = (__ballot_sync(0xFFFFFFFFu, ((lane < 8) ? sm_ibuf[lane] : 1) == 0) == 0u) ? 1 : 0;
-            if (lane == 0) {
-                cm.inv_zk = inv_zk; cm.pivot_k = pivot_k; cm.eff_pivot_p = eff_pivot_p; cm.inv_final = inv_final;
-                cm.col_ok = ((ao != 0) && is_finite_bits(sq) && (fabsf(sq - 1.0f) <= 1e-4f)) ? 1u : 0u;
-                col_meta[b * W + c] = cm;
-            }
-        }
-        __syncthreads();
-    }
-
-    // 2) Load & deduplicate sparse draft supports
     for (int d = 0; d < active_drafts; ++d) {
-        if (tid < 64) {
-            const int64_t base = ((int64_t)b * num_drafts + d) * DFLASH_MAX_SUP;
-            const int64_t id64 = draft_sup_ids[base + tid];
-            sm_did[d][tid] = (id64 >= 0 && id64 < V) ? static_cast<int32_t>(id64) : -1;
-            sm_dp[d][tid] = draft_sup_probs[base + tid];
-        }
+        const int64_t base = ((int64_t)b * num_drafts + d) * DFLASH_MAX_SUP;
+        const int64_t id64 = draft_sup_ids[base + tid];
+        sm_did[d][tid] = (id64 >= 0 && id64 < V) ? static_cast<int32_t>(id64) : -1;
+        sm_dp[d][tid] = draft_sup_probs[base + tid];
         __syncthreads();
-        if (tid < 64) {
-            bool owner = (sm_did[d][tid] >= 0);
-            if (owner) {
-                const int32_t my_id = sm_did[d][tid];
-                for (int j = tid + 1; j < 64; ++j) {
-                    if (sm_did[d][j] == my_id) { owner = false; break; }
-                }
+        bool owner = (sm_did[d][tid] >= 0);
+        if (owner) {
+            const int32_t my_id = sm_did[d][tid];
+            for (int j = tid + 1; j < DFLASH_MAX_SUP; ++j) {
+                if (sm_did[d][j] == my_id) { owner = false; break; }
             }
-            sm_downer[d][tid] = owner ? 1u : 0u;
         }
+        sm_downer[d][tid] = owner ? 1u : 0u;
         __syncthreads();
         if (tid == 0) {
             float s = 0.0f;
             bool ok = true;
-            for (int j = 0; j < 64; ++j) {
+            for (int j = 0; j < DFLASH_MAX_SUP; ++j) {
                 if (sm_downer[d][j]) {
                     const float v = sm_dp[d][j];
                     if (!(v >= 0.0f && is_finite_bits(v))) ok = false;
@@ -1350,14 +2230,58 @@ __global__ void sm87_dflash_dense_fallback_verify_kernel(
         __syncthreads();
     }
 
+    if (tid != 0) return;
+
+    DFlashFBReqState * req_st = fb_req_state_ptr(tile_cid, b, W);
+
+    const int lr = __ldg(live_rows);
+    auto is_sel = [&](const int r) -> bool {
+        const int32_t sl = __ldg(slots + r);
+        const int32_t sf = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+        return (r < lr) && (lr >= 0) && (lr <= B) && (sl >= 0) && (sl < capacity)
+            && (__ldg(req_gen + sf) == __ldg(generations + r));
+    };
+    int sharing = 0;
+    for (int r = 0; r < B; ++r) {
+        if (is_sel(r) && __ldg(slots + r) == slot) sharing += 1;
+    }
+    const bool live = is_sel(b) && (sharing <= 1) && (__ldg(req_status + safe) == 1);
+    bool valid = live && (lim >= 1) && (lim <= W);
+    for (int d = 0; d < active_drafts; ++d) {
+        const int64_t did = drafts[(int64_t)b * num_drafts + d];
+        valid = valid && (draft_valid[(int64_t)b * num_drafts + d] != 0u)
+                      && (did >= 0 && did < V)
+                      && (sm_dcol_ok[d] != 0u);
+    }
+    for (int c = 0; c < eff_lim; ++c) {
+        const DFlashColMeta cm = col_meta[b * W + c];
+        valid = valid && (cm.col_valid != 0u) && (cm.col_ok != 0u);
+    }
+
+    const int32_t offered = min(max(lim - 1, 0), num_drafts);
+    out_valid[b] = valid ? 1u : 0u;
+    out_offered_drafts[b] = offered;
+
+    if (!valid) {
+        out_accepted_drafts[b] = 0;
+        out_proposed_count[b] = 0;
+        out_rng_increment[b] = 0;
+        for (int c = 0; c < W; ++c) out_token_ids[(int64_t)b * W + c] = -1;
+        if (out_survival != nullptr) {
+            for (int d = 0; d < num_drafts; ++d) out_survival[(int64_t)b * num_drafts + d] = -1.0f;
+        }
+        req_st->pos = -1;
+        req_st->u_res = 0.0f;
+        return;
+    }
+
     auto eval_q_col = [&](const int c, const int tok) -> float {
         if (c >= lim) return (tok == 0) ? 1.0f : 0.0f;
         const DFlashColMeta cm = col_meta[b * W + c];
-
-        // Notice: EVEN for sparse columns, `cm` stores exact (m, inv_zk, pivot_k, eff_pivot_p, inv_final) if needed,
-        // wait: for sparse columns where total_cands <= tk, cm.pivot_k, cm.eff_pivot_p, cm.inv_final ARE ALREADY POPULATED!
         const __nv_bfloat16 * lrow = logits_bw + (int64_t)(b * W + c) * V;
-        const float sc = eval_dflash_target_score(lrow, hist_row, gmask_row, drafts_row, c, tok, V, temp, rep, pres, freq, neutral, gram_en);
+        const float sc = eval_dflash_target_score(
+            lrow, hist_row, gmask_row, drafts_row, c, tok, V, temp, rep, pres, freq, neutral, gram_en
+        );
         if (sc > -1e38f && sc >= cm.pivot_k) {
             const float e = __expf(sc - cm.m);
             const float p = e * cm.inv_zk;
@@ -1368,155 +2292,390 @@ __global__ void sm87_dflash_dense_fallback_verify_kernel(
 
     auto get_draft_p = [&](const int d, const int32_t tok) -> float {
         if (d >= lim - 1) return (tok == 0) ? 1.0f : 0.0f;
-        for (int j = 0; j < 64; ++j) {
+        for (int j = 0; j < DFLASH_MAX_SUP; ++j) {
             if (sm_downer[d][j] && sm_did[d][j] == tok) return sm_dp[d][j];
         }
         return 0.0f;
     };
 
-    if (tid == 0) {
-        const int lr = __ldg(live_rows);
-        auto is_sel = [&](const int r) -> bool {
-            const int32_t sl = __ldg(slots + r);
-            const int32_t sf = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
-            return (r < lr) && (lr >= 0) && (lr <= B) && (sl >= 0) && (sl < capacity)
-                && (__ldg(req_gen + sf) == __ldg(generations + r));
-        };
-        int sharing = 0;
-        for (int r = 0; r < B; ++r) {
-            if (is_sel(r) && __ldg(slots + r) == slot) sharing += 1;
-        }
-        const bool live = is_sel(b) && (sharing <= 1) && (__ldg(req_status + safe) == 1);
-        bool valid = live && (lim >= 1) && (lim <= W);
-        for (int d = 0; d < active_drafts; ++d) {
-            const int64_t did = drafts[(int64_t)b * num_drafts + d];
-            valid = valid && (draft_valid[(int64_t)b * num_drafts + d] != 0u)
-                          && (did >= 0 && did < V)
-                          && (sm_dcol_ok[d] != 0u);
-        }
-        for (int c = 0; c < eff_lim; ++c) {
-            const DFlashColMeta cm = col_meta[b * W + c];
-            valid = valid && (cm.col_valid != 0u) && (cm.col_ok != 0u);
-        }
-        const int32_t offered = min(max(lim - 1, 0), num_drafts);
-        out_valid[b] = valid ? 1u : 0u;
-        out_offered_drafts[b] = offered;
-        if (!valid) {
-            out_accepted_drafts[b] = 0;
-            out_proposed_count[b] = 0;
-            out_rng_increment[b] = 0;
-            for (int c = 0; c < W; ++c) out_token_ids[(int64_t)b * W + c] = -1;
-            if (out_survival != nullptr) { for (int d = 0; d < num_drafts; ++d) out_survival[(int64_t)b * num_drafts + d] = -1.0f; }
-            sm_pos = -1;
+    const uint64_t philox_seed = __ldg(req_seed + safe) ^ DFLASH_TARGET_RNG_DOMAIN;
+    const uint64_t philox_off  = (__ldg(rng_gen + safe) == __ldg(generations + b))
+        ? static_cast<uint64_t>(__ldg(rng_off + safe)) : 0ULL;
+    curandStatePhilox4_32_10_t rng_st;
+    curand_init(philox_seed, 0, philox_off, &rng_st);
+
+    int pos = num_drafts;
+    for (int i = 0; i < num_drafts; ++i) {
+        const int32_t did = (i < lim - 1) ? static_cast<int32_t>(drafts[(int64_t)b * num_drafts + i]) : 0;
+        const float q = eval_q_col(i, did);
+        const float p = get_draft_p(i, did);
+        const float u = curand_uniform(&rng_st);
+        if ((p > 0.0f && q >= p) || u * p < q) {
+            out_token_ids[(int64_t)b * W + i] = static_cast<int64_t>(did);
         } else {
-            const uint64_t philox_seed = __ldg(req_seed + safe) ^ DFLASH_TARGET_RNG_DOMAIN;
-            const uint64_t philox_off  = (__ldg(rng_gen + safe) == __ldg(generations + b))
-                ? static_cast<uint64_t>(__ldg(rng_off + safe)) : 0ULL;
-            curandStatePhilox4_32_10_t rng_st;
-            curand_init(philox_seed, 0, philox_off, &rng_st);
-            int pos = num_drafts;
-            for (int i = 0; i < num_drafts; ++i) {
-                const int32_t did = (i < lim - 1) ? static_cast<int32_t>(drafts[(int64_t)b * num_drafts + i]) : 0;
-                const float q = eval_q_col(i, did);
-                const float p = get_draft_p(i, did);
-                const float u = curand_uniform(&rng_st);
-                if ((p > 0.0f && q >= p) || u * p < q) {
-                    out_token_ids[(int64_t)b * W + i] = static_cast<int64_t>(did);
-                } else {
-                    pos = i;
-                    break;
+            pos = i;
+            break;
+        }
+    }
+    for (int i = pos; i < num_drafts; ++i) {
+        (void)curand_uniform(&rng_st);
+    }
+    const float u_res = curand_uniform(&rng_st);
+
+    for (int c = pos + 1; c < W; ++c) out_token_ids[(int64_t)b * W + c] = -1;
+    const int32_t accepted = min(pos, offered);
+    out_accepted_drafts[b] = accepted;
+    out_proposed_count[b]  = accepted + 1;
+    out_rng_increment[b]   = static_cast<int64_t>(4 * ((W + 1 + 3) / 4));
+
+    if (num_drafts > 0 && out_survival != nullptr) {
+        float surv = 1.0f;
+        for (int d = 0; d < num_drafts; ++d) {
+            const int32_t did = (d < lim - 1) ? static_cast<int32_t>(drafts[(int64_t)b * num_drafts + d]) : 0;
+            const float p = get_draft_p(d, did);
+            const float q = eval_q_col(d, did);
+            const float ratio = (p > 0.0f) ? fminf(q / p, 1.0f) : ((q > 0.0f) ? 1.0f : 0.0f);
+            surv = (d == 0) ? ratio : (surv * ratio);
+            out_survival[(int64_t)b * num_drafts + d] = surv;
+        }
+    }
+
+    if (pos >= lim) {
+        out_token_ids[(int64_t)b * W + pos] = 0;
+        req_st->pos = -1;
+        req_st->u_res = 0.0f;
+    } else {
+        req_st->pos = pos;
+        req_st->u_res = u_res;
+    }
+}
+
+__device__ __forceinline__ void load_draft_row_bloom(
+    const int b,
+    const int pos,
+    const int lim,
+    const int num_drafts,
+    const int V,
+    const int64_t * __restrict__ draft_sup_ids,
+    const float * __restrict__ draft_sup_probs,
+    const int tid,
+    int32_t * sm_raw_id,
+    float * sm_raw_p,
+    int32_t * sm_did,
+    float * sm_dp,
+    uint32_t * sm_bloom,
+    int32_t & sm_d_cnt
+) {
+    if (tid < 64) sm_bloom[tid] = 0u;
+    if (tid == 0) sm_d_cnt = 0;
+    if (pos < num_drafts && pos < lim - 1 && draft_sup_ids != nullptr) {
+        if (tid < 64) {
+            const int64_t base = ((int64_t)b * num_drafts + pos) * DFLASH_MAX_SUP;
+            const int64_t id64 = draft_sup_ids[base + tid];
+            sm_raw_id[tid] = (id64 >= 0 && id64 < V) ? static_cast<int32_t>(id64) : -1;
+            sm_raw_p[tid] = draft_sup_probs[base + tid];
+        }
+        __syncthreads();
+        if (tid < 64) {
+            const int32_t my_id = sm_raw_id[tid];
+            bool owner = (my_id >= 0);
+            if (owner) {
+                for (int j = tid + 1; j < DFLASH_MAX_SUP; ++j) {
+                    if (sm_raw_id[j] == my_id) { owner = false; break; }
                 }
             }
-            for (int i = pos; i < num_drafts; ++i) {
-                (void)curand_uniform(&rng_st);
+            if (owner) {
+                const int p_idx = atomicAdd(&sm_d_cnt, 1);
+                sm_did[p_idx] = my_id;
+                sm_dp[p_idx] = sm_raw_p[tid];
+                atomicOr(&sm_bloom[(my_id & 2047) >> 5], 1u << (my_id & 31));
             }
-            sm_pos = pos;
-            sm_u_res = curand_uniform(&rng_st);
+        }
+    } else if (pos < num_drafts && pos >= lim - 1) {
+        if (tid == 0) {
+            sm_did[0] = 0;
+            sm_dp[0] = 1.0f;
+            sm_d_cnt = 1;
+            sm_bloom[0] = 1u;
         }
     }
     __syncthreads();
-    if (sm_pos < 0) return;
+}
 
-    const int pos = sm_pos;
-    int sampled_id = 0;
-    if (pos < lim) {
-        // Pass 1: total relu(q - p) sum
-        float lsum = 0.0f;
-        for (int i = tid; i < V; i += 256) {
-            const float q = eval_q_col(pos, i);
-            const float p = (pos == num_drafts) ? 0.0f : get_draft_p(pos, i);
-            lsum += fmaxf(q - p, 0.0f);
-        }
-        lsum = warp_reduce_sum_f32(lsum);
-        if (lane == 0) sm_fbuf[warp] = lsum;
-        __syncthreads();
-        if (warp == 0) {
-            float s = warp_reduce_sum_f32((lane < 8) ? sm_fbuf[lane] : 0.0f);
-            if (lane == 0) {
-                sm_u_res *= s;
-                sm_sampled_id = V;
-                sm_last_valid_id = -1;
-                sm_run_sum = 0.0f;
-            }
-        }
-        __syncthreads();
-        const float u_thresh = sm_u_res;
+__launch_bounds__(128, 4)
+__global__ void sm87_dflash_fb_res_tile_sum_kernel(
+    const int32_t * __restrict__ need_fallback,
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const DFlashColMeta * __restrict__ col_meta,
+    const int64_t * __restrict__ draft_sup_ids,
+    const float * __restrict__ draft_sup_probs,
+    const int64_t * __restrict__ drafts,
+    const int32_t * __restrict__ slots,
+    const int32_t * __restrict__ token_limits,
+    int32_t * __restrict__ tile_cid,
+    const int64_t hist_stride,
+    const int64_t mask_stride,
+    const int32_t capacity,
+    const int32_t W,
+    const int32_t V
+) {
+    const int b = blockIdx.y;
+    if (__ldg(need_fallback + b) == 0) return;
+    const DFlashFBReqState req_st = *fb_req_state_ptr(tile_cid, b, W);
+    const int pos = req_st.pos;
+    if (pos < 0) return;
 
-        // Pass 2: deterministic ascending tile scan matching DeviceSamplingFromProb
-        for (int base = 0; base < V; base += 256) {
-            const int tok = base + tid;
-            float r = 0.0f;
-            if (tok < V) {
-                const float q = eval_q_col(pos, tok);
-                const float p = (pos == num_drafts) ? 0.0f : get_draft_p(pos, tok);
-                r = fmaxf(q - p, 0.0f);
-            }
-            sm_tile_r[tid] = r;
-            __syncthreads();
-            if (tid == 0) {
-                float run = sm_run_sum;
-                int sid = sm_sampled_id;
-                int lvid = sm_last_valid_id;
-                const int lim_t = min(256, V - base);
-                for (int j = 0; j < lim_t; ++j) {
-                    const float rj = sm_tile_r[j];
-                    if (rj > 0.0f) {
-                        lvid = base + j;
-                        run += rj;
-                        if (sid == V && run > u_thresh) {
-                            sid = base + j;
-                        }
+    const int blk = blockIdx.x; // 0..63
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int lim = __ldg(token_limits + b);
+    const int num_drafts = W - 1;
+
+    __shared__ int32_t  sm_raw_id[64];
+    __shared__ float    sm_raw_p[64];
+    __shared__ int32_t  sm_did[64];
+    __shared__ float    sm_dp[64];
+    __shared__ uint32_t sm_bloom[64];
+    __shared__ int32_t  sm_d_cnt;
+    __shared__ float    sm_f[4];
+    __shared__ int32_t  sm_i[4];
+
+    load_draft_row_bloom(
+        b, pos, lim, num_drafts, V, draft_sup_ids, draft_sup_probs, tid,
+        sm_raw_id, sm_raw_p, sm_did, sm_dp, sm_bloom, sm_d_cnt
+    );
+
+    const int32_t sl = __ldg(slots + b);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+    const float temp = __ldg(params + safe * 6 + 0);
+    const float rep  = __ldg(params + safe * 6 + 3);
+    const float pres = __ldg(params + safe * 6 + 4);
+    const float freq = __ldg(params + safe * 6 + 5);
+    const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
+    const bool gram_en = (__ldg(gram_enabled + safe) != 0);
+
+    const DFlashColMeta cm = col_meta[b * W + pos];
+    const __nv_bfloat16 * lrow = logits_bw + (int64_t)(b * W + pos) * V;
+    const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
+    const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
+    const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)b * num_drafts) : nullptr;
+
+    float sc_q_lo = cm.pivot_k;
+    if (cm.eff_pivot_p > 0.0f && cm.inv_zk > 0.0f) {
+        const float e_lo = cm.eff_pivot_p / cm.inv_zk;
+        if (e_lo > 1e-38f) sc_q_lo = fmaxf(sc_q_lo, cm.m + logf(e_lo) - 0.1f);
+    }
+    const int d_cnt = sm_d_cnt;
+
+    const int tile_stride = (V + DFLASH_TILES - 1) / DFLASH_TILES;
+    const int v_start = blk * tile_stride;
+    const int v_end   = min(V, v_start + tile_stride);
+
+    float lsum = 0.0f;
+    int llast = -1;
+    for (int tok = v_start + tid; tok < v_end; tok += 128) {
+        const float sc = eval_dflash_target_score(
+            lrow, hist_row, gmask_row, drafts_row, pos, tok, V, temp, rep, pres, freq, neutral, gram_en
+        );
+        if (sc > -1e38f && sc >= sc_q_lo && sc >= cm.pivot_k) {
+            const float e = __expf(sc - cm.m);
+            const float p = e * cm.inv_zk;
+            if (p > 0.0f && p >= cm.eff_pivot_p) {
+                const float q = e * cm.inv_final;
+                float dp = 0.0f;
+                if (d_cnt > 0 && (((sm_bloom[(tok & 2047) >> 5] >> (tok & 31)) & 1u) != 0u)) {
+                    for (int j = 0; j < d_cnt; ++j) {
+                        if (sm_did[j] == tok) { dp = sm_dp[j]; break; }
                     }
                 }
-                sm_run_sum = run;
-                sm_sampled_id = sid;
-                sm_last_valid_id = lvid;
+                const float r = fmaxf(q - dp, 0.0f);
+                if (r > 0.0f) {
+                    lsum += r;
+                    if (tok > llast) llast = tok;
+                }
             }
-            __syncthreads();
-            if (sm_sampled_id != V) break;
         }
-        sampled_id = (sm_sampled_id != V) ? sm_sampled_id : sm_last_valid_id;
+    }
+
+    lsum = warp_reduce_sum_f32(lsum);
+    llast = warp_reduce_max_i32(llast);
+    if (lane == 0) { sm_f[warp] = lsum; sm_i[warp] = llast; }
+    __syncthreads();
+    if (warp == 0) {
+        float s = warp_reduce_sum_f32((lane < 4) ? sm_f[lane] : 0.0f);
+        int lv = warp_reduce_max_i32((lane < 4) ? sm_i[lane] : -1);
+        if (lane == 0) {
+            fb_res_tile_sum_ptr(tile_cid, b, W)[blk] = s;
+            fb_res_tile_last_ptr(tile_cid, b, W)[blk] = lv;
+        }
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void sm87_dflash_fb_res_sample_kernel(
+    const int32_t * __restrict__ need_fallback,
+    const __nv_bfloat16 * __restrict__ logits_bw,
+    const int32_t * __restrict__ histogram,
+    const int32_t * __restrict__ gmask,
+    const int32_t * __restrict__ gram_enabled,
+    const float * __restrict__ params,
+    const DFlashColMeta * __restrict__ col_meta,
+    const int64_t * __restrict__ draft_sup_ids,
+    const float * __restrict__ draft_sup_probs,
+    const int64_t * __restrict__ drafts,
+    const int32_t * __restrict__ slots,
+    const int32_t * __restrict__ token_limits,
+    int32_t * __restrict__ tile_cid,
+    int64_t * __restrict__ out_token_ids,
+    const int64_t hist_stride,
+    const int64_t mask_stride,
+    const int32_t capacity,
+    const int32_t W,
+    const int32_t V
+) {
+    const int b = blockIdx.x;
+    if (__ldg(need_fallback + b) == 0) return;
+    const DFlashFBReqState req_st = *fb_req_state_ptr(tile_cid, b, W);
+    const int pos = req_st.pos;
+    if (pos < 0) return;
+
+    const int tid = threadIdx.x;
+    const int lim = __ldg(token_limits + b);
+    const int num_drafts = W - 1;
+
+    __shared__ int32_t  sm_raw_id[64];
+    __shared__ float    sm_raw_p[64];
+    __shared__ int32_t  sm_did[64];
+    __shared__ float    sm_dp[64];
+    __shared__ uint32_t sm_bloom[64];
+    __shared__ int32_t  sm_d_cnt;
+    __shared__ int      sm_win_tile;
+    __shared__ int      sm_global_last;
+    __shared__ float    sm_u_thresh;
+    __shared__ float    sm_run_sum;
+    __shared__ int      sm_sampled_id;
+    __shared__ int      sm_last_valid_id;
+    __shared__ float    sm_tile_r[256];
+
+    load_draft_row_bloom(
+        b, pos, lim, num_drafts, V, draft_sup_ids, draft_sup_probs, tid,
+        sm_raw_id, sm_raw_p, sm_did, sm_dp, sm_bloom, sm_d_cnt
+    );
+
+    if (tid == 0) {
+        const float * tsum = fb_res_tile_sum_ptr(tile_cid, b, W);
+        const int32_t * tlast = fb_res_tile_last_ptr(tile_cid, b, W);
+        float tot = 0.0f;
+        int glast = -1;
+        for (int t = 0; t < DFLASH_TILES; ++t) {
+            tot += tsum[t];
+            if (tlast[t] >= 0) glast = tlast[t];
+        }
+        const float u_thresh = req_st.u_res * tot;
+        float pref = 0.0f;
+        int win = -1;
+        for (int t = 0; t < DFLASH_TILES; ++t) {
+            const float ts = tsum[t];
+            if (pref + ts > u_thresh) { win = t; break; }
+            pref += ts;
+        }
+        sm_win_tile = win;
+        sm_global_last = glast;
+        sm_u_thresh = u_thresh;
+        sm_run_sum = pref;
+        sm_sampled_id = V;
+        sm_last_valid_id = -1;
+    }
+    __syncthreads();
+
+    const int win_tile = sm_win_tile;
+    if (win_tile < 0) {
+        if (tid == 0) out_token_ids[(int64_t)b * W + pos] = static_cast<int64_t>(sm_global_last);
+        return;
+    }
+
+    const int32_t sl = __ldg(slots + b);
+    const int32_t safe = (sl < 0) ? 0 : ((sl >= capacity) ? (capacity - 1) : sl);
+    const float temp = __ldg(params + safe * 6 + 0);
+    const float rep  = __ldg(params + safe * 6 + 3);
+    const float pres = __ldg(params + safe * 6 + 4);
+    const float freq = __ldg(params + safe * 6 + 5);
+    const bool neutral = (rep == 1.0f) && (__float_as_int(pres) == 0) && (__float_as_int(freq) == 0);
+    const bool gram_en = (__ldg(gram_enabled + safe) != 0);
+
+    const DFlashColMeta cm = col_meta[b * W + pos];
+    const __nv_bfloat16 * lrow = logits_bw + (int64_t)(b * W + pos) * V;
+    const int32_t * hist_row = histogram + (int64_t)safe * hist_stride;
+    const int32_t * gmask_row = gmask + (int64_t)safe * mask_stride;
+    const int64_t * drafts_row = (W > 1 && drafts != nullptr) ? (drafts + (int64_t)b * num_drafts) : nullptr;
+
+    float sc_q_lo = cm.pivot_k;
+    if (cm.eff_pivot_p > 0.0f && cm.inv_zk > 0.0f) {
+        const float e_lo = cm.eff_pivot_p / cm.inv_zk;
+        if (e_lo > 1e-38f) sc_q_lo = fmaxf(sc_q_lo, cm.m + logf(e_lo) - 0.1f);
+    }
+    const int d_cnt = sm_d_cnt;
+    const float u_thresh = sm_u_thresh;
+
+    const int tile_stride = (V + DFLASH_TILES - 1) / DFLASH_TILES;
+    const int v_start = win_tile * tile_stride;
+    const int v_end   = min(V, v_start + tile_stride);
+
+    for (int base = v_start; base < v_end; base += 256) {
+        const int tok = base + tid;
+        float r = 0.0f;
+        if (tok < v_end) {
+            const float sc = eval_dflash_target_score(
+                lrow, hist_row, gmask_row, drafts_row, pos, tok, V, temp, rep, pres, freq, neutral, gram_en
+            );
+            if (sc > -1e38f && sc >= sc_q_lo && sc >= cm.pivot_k) {
+                const float e = __expf(sc - cm.m);
+                const float p = e * cm.inv_zk;
+                if (p > 0.0f && p >= cm.eff_pivot_p) {
+                    const float q = e * cm.inv_final;
+                    float dp = 0.0f;
+                    if (d_cnt > 0 && (((sm_bloom[(tok & 2047) >> 5] >> (tok & 31)) & 1u) != 0u)) {
+                        for (int j = 0; j < d_cnt; ++j) {
+                            if (sm_did[j] == tok) { dp = sm_dp[j]; break; }
+                        }
+                    }
+                    r = fmaxf(q - dp, 0.0f);
+                }
+            }
+        }
+        sm_tile_r[tid] = r;
+        __syncthreads();
+        if (tid == 0) {
+            float run = sm_run_sum;
+            int sid = sm_sampled_id;
+            int lvid = sm_last_valid_id;
+            const int lim_t = min(256, v_end - base);
+            for (int j = 0; j < lim_t; ++j) {
+                const float rj = sm_tile_r[j];
+                if (rj > 0.0f) {
+                    lvid = base + j;
+                    run += rj;
+                    if (sid == V && run > u_thresh) sid = base + j;
+                }
+            }
+            sm_run_sum = run;
+            sm_sampled_id = sid;
+            sm_last_valid_id = lvid;
+        }
+        __syncthreads();
+        if (sm_sampled_id != V) break;
     }
 
     if (tid == 0) {
-        const int32_t offered = min(max(lim - 1, 0), num_drafts);
+        const int sampled_id = (sm_sampled_id != V)
+            ? sm_sampled_id
+            : ((sm_last_valid_id >= 0) ? sm_last_valid_id : sm_global_last);
         out_token_ids[(int64_t)b * W + pos] = static_cast<int64_t>(sampled_id);
-        for (int c = pos + 1; c < W; ++c) out_token_ids[(int64_t)b * W + c] = -1;
-        const int32_t accepted = min(pos, offered);
-        out_accepted_drafts[b] = accepted;
-        out_proposed_count[b]  = accepted + 1;
-        out_rng_increment[b]   = static_cast<int64_t>(4 * ((W + 1 + 3) / 4));
-        if (num_drafts > 0 && out_survival != nullptr) {
-            float surv = 1.0f;
-            for (int d = 0; d < num_drafts; ++d) {
-                const int32_t did = (d < lim - 1) ? static_cast<int32_t>(drafts[(int64_t)b * num_drafts + d]) : 0;
-                const float p = get_draft_p(d, did);
-                const float q = eval_q_col(d, did);
-                const float ratio = (p > 0.0f) ? fminf(q / p, 1.0f) : ((q > 0.0f) ? 1.0f : 0.0f);
-                surv = (d == 0) ? ratio : (surv * ratio);
-                out_survival[(int64_t)b * num_drafts + d] = surv;
-            }
-        }
     }
 }
 
@@ -1593,21 +2752,30 @@ void sm87_dflash_verify_es(
 
     auto stream = at::cuda::getCurrentCUDAStream().stream();
 
+    const __nv_bfloat16 * logits_p = reinterpret_cast<const __nv_bfloat16 *>(logits_bw.data_ptr());
+    const int32_t * hist_p = histogram.data_ptr<int32_t>();
+    const int32_t * gmask_p = gmask.data_ptr<int32_t>();
+    const int32_t * gram_en_p = gram_enabled.data_ptr<int32_t>();
+    const float * params_p = params.data_ptr<float>();
+    const int32_t * slots_p = slots.data_ptr<int32_t>();
+    const int64_t hist_stride = histogram.stride(0);
+    const int64_t mask_stride = gmask.stride(0);
+
     sm87_dflash_score_tile_topk_kernel<<<dim3(DFLASH_TILES, R), 128, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16 *>(logits_bw.data_ptr()),
-        histogram.data_ptr<int32_t>(),
+        logits_p,
+        hist_p,
         drafts_p,
-        slots.data_ptr<int32_t>(),
-        params.data_ptr<float>(),
+        slots_p,
+        params_p,
         top_k.data_ptr<int32_t>(),
-        gmask.data_ptr<int32_t>(),
-        gram_enabled.data_ptr<int32_t>(),
+        gmask_p,
+        gram_en_p,
         token_limits.data_ptr<int32_t>(),
         tile_stats,
         tile_cs,
         tile_cid,
-        histogram.stride(0),
-        gmask.stride(0),
+        hist_stride,
+        mask_stride,
         capacity,
         W,
         V
@@ -1618,14 +2786,14 @@ void sm87_dflash_verify_es(
         tile_cs,
         tile_cid,
         drafts_p,
-        slots.data_ptr<int32_t>(),
+        slots_p,
         generations.data_ptr<int64_t>(),
         live_rows.data_ptr<int32_t>(),
         req_gen.data_ptr<int64_t>(),
         req_status.data_ptr<int32_t>(),
         top_k.data_ptr<int32_t>(),
-        params.data_ptr<float>(),
-        gram_enabled.data_ptr<int32_t>(),
+        params_p,
+        gram_en_p,
         token_limits.data_ptr<int32_t>(),
         col_meta,
         tsup_ids,
@@ -1634,6 +2802,38 @@ void sm87_dflash_verify_es(
         B,
         W,
         V
+    );
+
+    // Multi-CTA fallback column resolution (2-insn early exit whenever use_sparse != 0)
+    sm87_dflash_fb_tk_hist0_kernel<<<dim3(DFLASH_FB_TILES, R), 256, 0, stream>>>(
+        logits_p, hist_p, gmask_p, gram_en_p, params_p, drafts_p, slots_p,
+        col_meta, tile_cs, tile_cid, hist_stride, mask_stride, capacity, W, V
+    );
+    sm87_dflash_fb_tk_red0_kernel<<<R, 256, 0, stream>>>(
+        slots_p, params_p, col_meta, tile_cs, tile_cid, capacity, W
+    );
+    sm87_dflash_fb_tk_collect_kernel<<<dim3(DFLASH_FB_TILES, R), 256, 0, stream>>>(
+        logits_p, hist_p, gmask_p, gram_en_p, params_p, drafts_p, slots_p,
+        col_meta, tile_cs, tile_cid, hist_stride, mask_stride, capacity, W, V
+    );
+    sm87_dflash_fb_tk_red1_kernel<<<R, 256, 0, stream>>>(
+        logits_p, hist_p, gmask_p, gram_en_p, params_p, drafts_p, slots_p,
+        col_meta, tile_cs, tile_cid, hist_stride, mask_stride, capacity, W, V
+    );
+    sm87_dflash_fb_p_hist0_kernel<<<dim3(DFLASH_FB_TILES, R), 256, 0, stream>>>(
+        logits_p, hist_p, gmask_p, gram_en_p, params_p, drafts_p, slots_p,
+        col_meta, tile_cs, tile_cid, hist_stride, mask_stride, capacity, W, V
+    );
+    sm87_dflash_fb_p_red0_kernel<<<R, 256, 0, stream>>>(
+        slots_p, params_p, col_meta, tile_cs, tile_cid, capacity, W
+    );
+    sm87_dflash_fb_p_collect_kernel<<<dim3(DFLASH_FB_TILES, R), 256, 0, stream>>>(
+        logits_p, hist_p, gmask_p, gram_en_p, params_p, drafts_p, slots_p,
+        col_meta, tile_cs, tile_cid, hist_stride, mask_stride, capacity, W, V
+    );
+    sm87_dflash_fb_p_red1_kernel<<<R, 256, 0, stream>>>(
+        logits_p, hist_p, gmask_p, gram_en_p, params_p, drafts_p, slots_p,
+        col_meta, tile_cs, tile_cid, hist_stride, mask_stride, capacity, W, V
     );
 
     sm87_dflash_sparse_verify_kernel<<<B, 64, 0, stream>>>(
@@ -1644,7 +2844,7 @@ void sm87_dflash_verify_es(
         dsup_probs_p,
         drafts_p,
         dvalid_p,
-        slots.data_ptr<int32_t>(),
+        slots_p,
         generations.data_ptr<int64_t>(),
         live_rows.data_ptr<int32_t>(),
         req_gen.data_ptr<int64_t>(),
@@ -1667,20 +2867,20 @@ void sm87_dflash_verify_es(
         V
     );
 
-    sm87_dflash_dense_fallback_verify_kernel<<<B, 256, 0, stream>>>(
+    // Multi-CTA fallback chain check + tiled residual sampling (2-insn early exit whenever need_fb == 0)
+    sm87_dflash_fb_chain_kernel<<<B, 64, 0, stream>>>(
         need_fb,
-        reinterpret_cast<const __nv_bfloat16 *>(logits_bw.data_ptr()),
-        histogram.data_ptr<int32_t>(),
-        gmask.data_ptr<int32_t>(),
-        gram_enabled.data_ptr<int32_t>(),
-        top_k.data_ptr<int32_t>(),
-        params.data_ptr<float>(),
+        logits_p,
+        hist_p,
+        gmask_p,
+        gram_en_p,
+        params_p,
         col_meta,
         dsup_ids_p,
         dsup_probs_p,
         drafts_p,
         dvalid_p,
-        slots.data_ptr<int32_t>(),
+        slots_p,
         generations.data_ptr<int64_t>(),
         live_rows.data_ptr<int32_t>(),
         req_gen.data_ptr<int64_t>(),
@@ -1689,6 +2889,7 @@ void sm87_dflash_verify_es(
         rng_gen.data_ptr<int64_t>(),
         rng_off.data_ptr<int64_t>(),
         token_limits.data_ptr<int32_t>(),
+        tile_cid,
         out_token_ids.data_ptr<int64_t>(),
         out_proposed_count.data_ptr<int32_t>(),
         out_accepted_drafts.data_ptr<int32_t>(),
@@ -1696,10 +2897,53 @@ void sm87_dflash_verify_es(
         reinterpret_cast<uint8_t *>(out_valid.data_ptr()),
         out_rng_increment.data_ptr<int64_t>(),
         surv_p,
-        histogram.stride(0),
-        gmask.stride(0),
+        hist_stride,
+        mask_stride,
         capacity,
         B,
+        W,
+        V
+    );
+
+    sm87_dflash_fb_res_tile_sum_kernel<<<dim3(DFLASH_TILES, B), 128, 0, stream>>>(
+        need_fb,
+        logits_p,
+        hist_p,
+        gmask_p,
+        gram_en_p,
+        params_p,
+        col_meta,
+        dsup_ids_p,
+        dsup_probs_p,
+        drafts_p,
+        slots_p,
+        token_limits.data_ptr<int32_t>(),
+        tile_cid,
+        hist_stride,
+        mask_stride,
+        capacity,
+        W,
+        V
+    );
+
+    sm87_dflash_fb_res_sample_kernel<<<B, 256, 0, stream>>>(
+        need_fb,
+        logits_p,
+        hist_p,
+        gmask_p,
+        gram_en_p,
+        params_p,
+        col_meta,
+        dsup_ids_p,
+        dsup_probs_p,
+        drafts_p,
+        slots_p,
+        token_limits.data_ptr<int32_t>(),
+        tile_cid,
+        out_token_ids.data_ptr<int64_t>(),
+        hist_stride,
+        mask_stride,
+        capacity,
         W,
         V
     );
