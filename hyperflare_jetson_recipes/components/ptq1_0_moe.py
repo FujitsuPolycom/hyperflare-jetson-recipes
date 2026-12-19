@@ -447,6 +447,7 @@ class PTQ1MoE:
         grouped_chunk_mode: int | None = None,
         pre_q8_in: torch.Tensor | None = None,
         d_active_m: torch.Tensor | None = None,
+        return_fp32: bool = False,
     ) -> torch.Tensor:
         M = int(x.shape[0])
         H = self.hidden_size
@@ -459,8 +460,13 @@ class PTQ1MoE:
         skip_q = pre_q8_in is not None
         if skip_q:
             assert not force_prefill and grouped_chunk_mode is None, "pre_q8_in assumes default M>8 TC / M<=8 decode layout"
+        want_fp32_out = bool(return_fp32 and (self.w13_q26 is not None) and (force_prefill or M > 8) and out is None)
         if out is None:
-            out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+            out = (
+                torch.empty((1,), dtype=torch.bfloat16, device=device)
+                if want_fp32_out
+                else torch.empty((M, H), dtype=torch.bfloat16, device=device)
+            )
 
         # B4b_10 zero-expansion split-weight fast path (decode + verify + zero-LUT prefill):
         if self.w13_q26 is not None:
@@ -501,7 +507,19 @@ class PTQ1MoE:
             t32_start = torch.empty((max_t32,), dtype=torch.int32, device=device)
             t32_len = torch.empty((max_t32,), dtype=torch.int32, device=device)
             q8_in_tc = pre_q8_in if skip_q else torch.empty((q8_128_moe_bytes(M, H),), dtype=torch.uint8, device=device)
-            inter_sorted = torch.empty((T, I), dtype=torch.bfloat16, device=device)
+            use_v6_fused = (
+                M >= 256
+                and self.use_fwht128
+                and self.signs_down is not None
+                and (I % 128 == 0)
+                and (H % 128 == 0)
+                and (I // 128 <= 11)
+            )
+            inter_sorted = (
+                torch.empty((1,), dtype=torch.bfloat16, device=device)
+                if use_v6_fused
+                else torch.empty((T, I), dtype=torch.bfloat16, device=device)
+            )
             q8_inter_tc = torch.empty((q8_128_moe_bytes(T, I),), dtype=torch.uint8, device=device)
             down_slot = torch.empty((M, H), dtype=torch.float32, device=device)
             op_moe_ptq1_0_b4b10_prefill_v35_bf16(
@@ -513,7 +531,7 @@ class PTQ1MoE:
                 q8_in_tc, inter_sorted, q8_inter_tc, down_slot, out, skip_q, d_active_m,
                 t64_expert, t64_start, t64_len,
             )
-            return out
+            return down_slot if want_fp32_out else out
 
         if not force_prefill and (grouped_chunk_mode is not None or (2 <= M <= 8)):
             cm = int(grouped_chunk_mode) if grouped_chunk_mode is not None else 1

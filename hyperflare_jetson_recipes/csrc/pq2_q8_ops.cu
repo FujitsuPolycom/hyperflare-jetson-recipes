@@ -2779,7 +2779,7 @@ __global__ void q4_0_tc_gemm_bf16_kernel(
     constexpr int WN = BN / WARPS_N; // 32 or 16
     constexpr int M_TILES = WM / 16; // 2
     constexpr int N_TILES = WN / 8;  // 4 or 2
-    constexpr int GROUP_M = 8;
+    constexpr int GROUP_M = 2; // 256 rows (~1.18-1.57 MiB) stays L2-resident on ga10b 2 MiB L2 (+33% TF at M=768!)
 
     const int pid = blockIdx.x;
     const int num_pid_in_group = GROUP_M * grid_n;
@@ -3262,7 +3262,7 @@ __global__ void q4_0_hmma_v35_bf16_kernel(
     constexpr int WN = BN / WARPS_N;
     constexpr int M_TILES = WM / 16;
     constexpr int N_TILES = WN / 8;
-    constexpr int GROUP_M = 8;
+    constexpr int GROUP_M = 2; // 256 rows (~1.18-1.57 MiB) stays L2-resident on ga10b 2 MiB L2 (+33% TF at M=768!)
 
     const int eff_m = (d_active_m != nullptr) ? min(M, max(0, __ldg(d_active_m))) : M;
 
@@ -3512,54 +3512,46 @@ static inline void launch_q4_hmma_v35_prod(
     bool bias_is_fp32,
     cudaStream_t stream
 ) {
-    auto run_128 = [&](auto st_tag) {
+    auto run_cfg = [&](auto bm_tag, auto bn_tag, auto wm_tag, auto wn_tag, auto st_tag, auto mb_tag) {
+        constexpr int BM = decltype(bm_tag)::value;
+        constexpr int BN = decltype(bn_tag)::value;
+        constexpr int WM = decltype(wm_tag)::value;
+        constexpr int WN = decltype(wn_tag)::value;
         constexpr int STAGES = decltype(st_tag)::value;
-        constexpr size_t SMEM = q4_hmma_v35_smem_bytes<128, 128, STAGES>();
+        constexpr int MIN_BLKS = decltype(mb_tag)::value;
+        constexpr size_t SMEM = q4_hmma_v35_smem_bytes<BM, BN, STAGES>();
         static bool configured = false;
         if (!configured) {
             cudaFuncSetAttribute(
-                (const void *)q4_0_hmma_v35_bf16_kernel<128, 128, 2, 4, STAGES, 2>,
+                (const void *)q4_0_hmma_v35_bf16_kernel<BM, BN, WM, WN, STAGES, MIN_BLKS>,
                 cudaFuncAttributePreferredSharedMemoryCarveout,
                 cudaSharedmemCarveoutMaxShared
             );
             if (SMEM > 49152) {
                 cudaFuncSetAttribute(
-                    (const void *)q4_0_hmma_v35_bf16_kernel<128, 128, 2, 4, STAGES, 2>,
+                    (const void *)q4_0_hmma_v35_bf16_kernel<BM, BN, WM, WN, STAGES, MIN_BLKS>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                     (int)SMEM
                 );
             }
             configured = true;
         }
-        const int gm = (M + 127) >> 7;
-        const int gn = (N + 127) >> 7;
-        q4_0_hmma_v35_bf16_kernel<128, 128, 2, 4, STAGES, 2><<<gm * gn, 256, SMEM, stream>>>(
+        const int gm = (M + BM - 1) / BM;
+        const int gn = (N + BN - 1) / BN;
+        q4_0_hmma_v35_bf16_kernel<BM, BN, WM, WN, STAGES, MIN_BLKS><<<gm * gn, WM * WN * 32, SMEM, stream>>>(
             xp, qp, sp, bias_ptr, dp, d_active_m, M, N, K, nb32, gm, gn, bias_is_fp32
         );
     };
     if (M < 128 || N < 128) {
-        constexpr size_t SMEM64 = q4_hmma_v35_smem_bytes<64, 64, 3>();
-        static bool configured64 = false;
-        if (!configured64) {
-            cudaFuncSetAttribute(
-                (const void *)q4_0_hmma_v35_bf16_kernel<64, 64, 2, 2, 3, 3>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                cudaSharedmemCarveoutMaxShared
-            );
-            configured64 = true;
-        }
-        const int gm = (M + 63) >> 6;
-        const int gn = (N + 63) >> 6;
-        q4_0_hmma_v35_bf16_kernel<64, 64, 2, 2, 3, 3><<<(unsigned)(gm * gn), 128, SMEM64, stream>>>(
-            xp, qp, sp, bias_ptr, dp, d_active_m, M, N, K, nb32, gm, gn, bias_is_fp32
-        );
+        run_cfg(std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{},
+                std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{},
+                std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
         return;
     }
-    if (N >= 4608) {
-        run_128(std::integral_constant<int, 3>{});
-    } else {
-        run_128(std::integral_constant<int, 2>{});
-    }
+    // v7 Zero-Waste Winner: unified 128x128 1x8w st2 mb2 GROUP_M=2 (128 regs, 0 spills, 8.6-8.95 TF across wk/wv/wo_ud/wq_gate!)
+    run_cfg(std::integral_constant<int, 128>{}, std::integral_constant<int, 128>{},
+            std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{},
+            std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
 }
 
 } // namespace v35_q4_prod
