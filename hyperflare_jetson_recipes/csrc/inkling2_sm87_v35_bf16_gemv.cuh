@@ -518,6 +518,18 @@ static inline bool try_launch_v35_bf16_1x(
                 x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N);
             return true;
         }
+        if (M == 5) {
+            const int g = (N + 63) / 64;
+            bf16_tc_gemv_k64_kernel<5, true, 1><<<dim3((unsigned)g, 1u), 128, 0, stream>>>(
+                x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N);
+            return true;
+        }
+        if (M == 6) {
+            const int g = (N + 63) / 64;
+            bf16_tc_gemv_k64_kernel<6, true, 1><<<dim3((unsigned)g, 1u), 128, 0, stream>>>(
+                x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N);
+            return true;
+        }
         if (M == 8) {
             const int g = (N + 63) / 64;
             bf16_tc_gemv_k64_kernel<8, true, 1><<<dim3((unsigned)g, 1u), 128, 0, stream>>>(
@@ -545,6 +557,16 @@ static inline bool try_launch_v35_bf16_1x(
                 x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N, K);
             return true;
         }
+        if (M == 5) {
+            bf16_tc_gemv_splitk_cta_kernel<5, 8, true, 1><<<dim3((unsigned)((N + 15) / 16), 1u), 256, 0, stream>>>(
+                x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N, K);
+            return true;
+        }
+        if (M == 6) {
+            bf16_tc_gemv_splitk_cta_kernel<6, 8, true, 1><<<dim3((unsigned)((N + 15) / 16), 1u), 256, 0, stream>>>(
+                x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N, K);
+            return true;
+        }
         if (M == 8) {
             bf16_tc_gemv_splitk_cta_kernel<8, 8, true, 1><<<dim3((unsigned)((N + 15) / 16), 1u), 256, 0, stream>>>(
                 x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N, K);
@@ -564,6 +586,16 @@ static inline bool try_launch_v35_bf16_1x(
         }
         if (M == 4) {
             bf16_tc_gemv_splitk_cta_kernel<4, 4, true, 1><<<dim3((unsigned)g, 1u), 128, 0, stream>>>(
+                x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N, K);
+            return true;
+        }
+        if (M == 5) {
+            bf16_tc_gemv_splitk_cta_kernel<5, 4, true, 1><<<dim3((unsigned)g, 1u), 128, 0, stream>>>(
+                x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N, K);
+            return true;
+        }
+        if (M == 6) {
+            bf16_tc_gemv_splitk_cta_kernel<6, 4, true, 1><<<dim3((unsigned)g, 1u), 128, 0, stream>>>(
                 x4, nullptr, nullptr, w4, nullptr, nullptr, op, nullptr, nullptr, N, K);
             return true;
         }
@@ -601,6 +633,12 @@ static inline void launch_v35_bf16_3x(
         } else if (M == 4) {
             bf16_tc_gemv_k64_kernel<4, true, 3><<<dim3((unsigned)((N + 63) / 64), 3u), 128, 0, stream>>>(
                 x0_4, x1_4, x2_4, w0_4, w1_4, w2_4, y0, y1, y2, N);
+        } else if (M == 5) {
+            bf16_tc_gemv_k64_kernel<5, true, 3><<<dim3((unsigned)((N + 63) / 64), 3u), 128, 0, stream>>>(
+                x0_4, x1_4, x2_4, w0_4, w1_4, w2_4, y0, y1, y2, N);
+        } else if (M == 6) {
+            bf16_tc_gemv_k64_kernel<6, true, 3><<<dim3((unsigned)((N + 63) / 64), 3u), 128, 0, stream>>>(
+                x0_4, x1_4, x2_4, w0_4, w1_4, w2_4, y0, y1, y2, N);
         } else {
             bf16_tc_gemv_k64_kernel<8, true, 3><<<dim3((unsigned)((N + 63) / 64), 3u), 128, 0, stream>>>(
                 x0_4, x1_4, x2_4, w0_4, w1_4, w2_4, y0, y1, y2, N);
@@ -618,6 +656,12 @@ static inline void launch_v35_bf16_3x(
             x0_4, x1_4, x2_4, w0_4, w1_4, w2_4, y0, y1, y2, N, k8);
     } else if (M == 4) {
         bf16_tc_gemv_splitk_cta_kernel<4, 8, true, 3><<<dim3((unsigned)((N + 15) / 16), 3u), 256, 0, stream>>>(
+            x0_4, x1_4, x2_4, w0_4, w1_4, w2_4, y0, y1, y2, N, K);
+    } else if (M == 5) {
+        bf16_tc_gemv_splitk_cta_kernel<5, 8, true, 3><<<dim3((unsigned)((N + 15) / 16), 3u), 256, 0, stream>>>(
+            x0_4, x1_4, x2_4, w0_4, w1_4, w2_4, y0, y1, y2, N, K);
+    } else if (M == 6) {
+        bf16_tc_gemv_splitk_cta_kernel<6, 8, true, 3><<<dim3((unsigned)((N + 15) / 16), 3u), 256, 0, stream>>>(
             x0_4, x1_4, x2_4, w0_4, w1_4, w2_4, y0, y1, y2, N, K);
     } else {
         bf16_tc_gemv_splitk_cta_kernel<8, 8, true, 3><<<dim3((unsigned)((N + 15) / 16), 3u), 256, 0, stream>>>(
@@ -645,6 +689,12 @@ static inline void launch_v35_bf16_2x(
             x0_4, x1_4, nullptr, w0_4, w1_4, nullptr, y0, y1, nullptr, N, k8);
     } else if (M == 4) {
         bf16_gemv_rowcta_batched_kernel<4, 96, 8, false, 2><<<dim3((unsigned)N, 2u), 96, 0, stream>>>(
+            x0_4, x1_4, nullptr, w0_4, w1_4, nullptr, y0, y1, nullptr, N, k8);
+    } else if (M == 5) {
+        bf16_gemv_rowcta_batched_kernel<5, 96, 8, false, 2><<<dim3((unsigned)N, 2u), 96, 0, stream>>>(
+            x0_4, x1_4, nullptr, w0_4, w1_4, nullptr, y0, y1, nullptr, N, k8);
+    } else if (M == 6) {
+        bf16_gemv_rowcta_batched_kernel<6, 96, 8, false, 2><<<dim3((unsigned)N, 2u), 96, 0, stream>>>(
             x0_4, x1_4, nullptr, w0_4, w1_4, nullptr, y0, y1, nullptr, N, k8);
     } else {
         bf16_gemv_rowcta_batched_kernel<8, 96, 6, false, 2><<<dim3((unsigned)N, 2u), 96, 0, stream>>>(

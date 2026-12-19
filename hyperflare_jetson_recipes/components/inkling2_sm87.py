@@ -486,7 +486,7 @@ def bf16_linear_3x(
     M = int(x0.shape[0])
     K = int(x0.shape[1])
     N = int(w0.shape[0])
-    if M in (1, 2, 4, 8) and (K & 63) == 0 and (N & 15) == 0:
+    if M in (1, 2, 4, 5, 6, 8) and (K & 63) == 0 and (N & 15) == 0:
         y0 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
         y1 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
         y2 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
@@ -510,7 +510,7 @@ def bf16_linear_2x(
     M = int(x0.shape[0])
     K = int(x0.shape[1])
     N = int(w0.shape[0])
-    if M in (1, 2, 4, 8) and (K & 7) == 0:
+    if M in (1, 2, 4, 5, 6, 8) and (K & 7) == 0:
         y0 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
         y1 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
         op_bf16_linear_2x(

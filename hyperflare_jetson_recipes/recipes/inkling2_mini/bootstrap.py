@@ -168,7 +168,7 @@ def _default_parameters() -> Inkling2MiniParameters:
     return RECIPE.parameters
 
 
-_SPARSE_SPECULATIVE_WIDTHS = (1, 2, 4, 8)
+_SPARSE_SPECULATIVE_WIDTHS = (1, 2, 4, 6, 8)
 
 
 @dataclass(frozen=True)

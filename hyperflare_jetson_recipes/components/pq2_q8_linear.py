@@ -181,6 +181,24 @@ def op_q4_0_folded_head_add_softcap_fp32(
     _pq2_q8_ext().q4_0_folded_head_add_softcap_fp32(qs, scales, latent, bias, base_logits, out_fp32, softcap)
 
 
+@torch.library.custom_op(
+    "bonsai9b::q4_0_folded_head_top64_fp32",
+    mutates_args=("out_fp32", "scratch_i32", "cand_keys", "cand_vals", "out_scores", "out_ids"),
+)
+def op_q4_0_folded_head_top64_fp32(
+    qs: torch.Tensor, scales: torch.Tensor,
+    latent: torch.Tensor, bias: torch.Tensor, base_logits: torch.Tensor,
+    out_fp32: torch.Tensor, scratch_i32: torch.Tensor,
+    cand_keys: torch.Tensor, cand_vals: torch.Tensor,
+    out_scores: torch.Tensor, out_ids: torch.Tensor,
+    softcap: float,
+) -> None:
+    _pq2_q8_ext().q4_0_folded_head_top64_fp32(
+        qs, scales, latent, bias, base_logits,
+        out_fp32, scratch_i32, cand_keys, cand_vals, out_scores, out_ids, softcap,
+    )
+
+
 @torch.library.custom_op("bonsai9b::q4_0_mmvq_swiglu_packed_bf16", mutates_args=("out",))
 def op_q4_0_mmvq_swiglu_packed_bf16(
     up_gate_qs: torch.Tensor, up_gate_scales: torch.Tensor, q8: torch.Tensor, out: torch.Tensor, K: int,

@@ -3867,7 +3867,7 @@ void inkling2_bf16_linear_small_m(
     const auto * xp = reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr());
     const auto * wp = reinterpret_cast<const __nv_bfloat16 *>(w.data_ptr());
     void * op = out.data_ptr();
-    if (!has_bias && !fp32_out && (M == 1 || M == 2 || M == 4 || M == 8)) {
+    if (!has_bias && !fp32_out && (M == 1 || M == 2 || M == 4 || M == 5 || M == 6 || M == 8)) {
         if (inkling2_sm87_v35_bf16::try_launch_v35_bf16_1x(
                 xp, wp, reinterpret_cast<__nv_bfloat16 *>(op), M, N, K, stream)) {
             return;
@@ -3908,7 +3908,7 @@ void inkling2_bf16_linear_3x(
     const int M = (int)x0.size(0);
     const int K = (int)x0.size(1);
     const int N = (int)w0.size(0);
-    TORCH_CHECK(M == 1 || M == 2 || M == 4 || M == 8, "inkling2_bf16_linear_3x supports M in {1,2,4,8}, got ", M);
+    TORCH_CHECK(M == 1 || M == 2 || M == 4 || M == 5 || M == 6 || M == 8, "inkling2_bf16_linear_3x supports M in {1,2,4,5,6,8}, got ", M);
     TORCH_CHECK((K & 63) == 0 && (N & 15) == 0, "inkling2_bf16_linear_3x requires K%64==0, N%16==0");
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     inkling2_sm87_v35_bf16::launch_v35_bf16_3x(
@@ -3948,7 +3948,7 @@ void inkling2_bf16_linear_2x(
     const int M = (int)x0.size(0);
     const int K = (int)x0.size(1);
     const int N = (int)w0.size(0);
-    TORCH_CHECK(M == 1 || M == 2 || M == 4 || M == 8, "inkling2_bf16_linear_2x supports M in {1,2,4,8}, got ", M);
+    TORCH_CHECK(M == 1 || M == 2 || M == 4 || M == 5 || M == 6 || M == 8, "inkling2_bf16_linear_2x supports M in {1,2,4,5,6,8}, got ", M);
     TORCH_CHECK((K & 7) == 0, "inkling2_bf16_linear_2x requires K%8==0");
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     inkling2_sm87_v35_bf16::launch_v35_bf16_2x(
