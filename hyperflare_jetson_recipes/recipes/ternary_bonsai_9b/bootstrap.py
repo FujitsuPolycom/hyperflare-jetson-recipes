@@ -392,7 +392,20 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 add(f"speculative{b}x{w}", op, "speculative", b, w, spec_inputs, enabled=True)
 
     with phase(progress, "Prepare and tune kernels") as stage:
-        tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        if getattr(session, "_recorded_requests", None):
+            tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        else:
+            for callback in session._finalizers:
+                callback()
+            session.synchronize()
+            session.tuning_report = {
+                "workload_schema": "ternary_bonsai_9b",
+                "autotune_effort": config.autotune_effort,
+                "requests": 0,
+                "selections": [],
+            }
+            session._tune_status = "ready"
+            tuning = session.tuning_report
 
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -404,7 +417,14 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         from ignition.preparation.compilation import compile_forward
 
         compile_kinds = ("prefill", "decode", "resume", "speculative", "vision")
-        to_compile = [name for name, sig in signatures.items() if sig.kind in compile_kinds]
+        to_compile = sorted(
+            (name for name, sig in signatures.items() if sig.kind in compile_kinds),
+            key=lambda n: (
+                signatures[n].kind == "vision",
+                signatures[n].batch_capacity * signatures[n].token_capacity,
+            ),
+            reverse=True,
+        )
         with phase(progress, "Compile forwards with Inductor", total=len(to_compile)) as stage:
             with transient_ctx(), torch.cuda.stream(warm):
                 for name in to_compile:
@@ -429,6 +449,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         sorted(
             capture_targets,
             key=lambda n: (
+                signatures[n].kind == "vision",
                 peak_bytes.get(n, 0),
                 signatures[n].batch_capacity * signatures[n].token_capacity,
                 signatures[n].kind == "prefill",

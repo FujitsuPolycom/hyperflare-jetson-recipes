@@ -101,9 +101,10 @@ def op_fused_add_rmsnorm_bf16(
 
 @torch.library.custom_op("bonsai::fused_add_rrms_bf16", mutates_args=("hidden", "rrms_out"))
 def op_fused_add_rrms_bf16(
-    hidden: torch.Tensor, delta: torch.Tensor | None, rrms_out: torch.Tensor, eps: float
+    hidden: torch.Tensor, delta: torch.Tensor | None, rrms_out: torch.Tensor, eps: float,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _ptq1_ext().fused_add_rrms_bf16(hidden, delta, rrms_out, eps)
+    _ptq1_ext().fused_add_rrms_bf16(hidden, delta, rrms_out, eps, d_active_m)
 
 
 @torch.library.custom_op("bonsai::fused_norm_fwht_q8_bf16", mutates_args=("out_q8",))
@@ -251,19 +252,35 @@ def op_small_bf16_gemv_norm(
     _ptq1_ext().small_bf16_gemv_norm(hidden, rrms, norm_w, w, out)
 
 
+@torch.library.custom_op("bonsai::gdn_wy_prefill_cuda", mutates_args=("ssm_state", "gdn_out"))
+def op_gdn_wy_prefill_cuda(
+    conv_out: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor,
+    dt_bias: torch.Tensor, ssm_a: torch.Tensor, ssm_state: torch.Tensor,
+    gdn_out: torch.Tensor, cu_seqlens_q: torch.Tensor, state_indices: torch.Tensor,
+    num_k_heads: int, num_v_heads: int, q_scale: float, eps: float,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _ptq1_ext().gdn_wy_prefill_cuda(
+        conv_out, alpha, beta, dt_bias, ssm_a, ssm_state,
+        gdn_out, cu_seqlens_q, state_indices, num_k_heads, num_v_heads, q_scale, eps, d_active_m,
+    )
+
+
 @torch.library.custom_op("bonsai::small_q8_g128_gemv", mutates_args=("out",))
 def op_small_q8_g128_gemv(
-    x: torch.Tensor, w_qs: torch.Tensor, w_scales: torch.Tensor, out: torch.Tensor
+    x: torch.Tensor, w_qs: torch.Tensor, w_scales: torch.Tensor, out: torch.Tensor,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _ptq1_ext().small_q8_g128_gemv(x, w_qs, w_scales, out)
+    _ptq1_ext().small_q8_g128_gemv(x, w_qs, w_scales, out, d_active_m)
 
 
 @torch.library.custom_op("bonsai::small_q8_g128_gemv_norm", mutates_args=("out",))
 def op_small_q8_g128_gemv_norm(
     hidden: torch.Tensor, rrms: torch.Tensor, norm_w: torch.Tensor,
     w_qs: torch.Tensor, w_scales: torch.Tensor, out: torch.Tensor,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _ptq1_ext().small_q8_g128_gemv_norm(hidden, rrms, norm_w, w_qs, w_scales, out)
+    _ptq1_ext().small_q8_g128_gemv_norm(hidden, rrms, norm_w, w_qs, w_scales, out, d_active_m)
 
 
 @torch.library.custom_op("bonsai::fused_qk_norm_rope_kv_write_bf16", mutates_args=("q_out", "gate_out", "k_cache", "v_cache"))
