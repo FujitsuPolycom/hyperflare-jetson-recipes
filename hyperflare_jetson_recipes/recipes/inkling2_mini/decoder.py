@@ -39,7 +39,9 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import (
 )
 from hyperflare_jetson_recipes.components.pq2_q8_linear import (
     Q4Linear,
+    op_q4_0_mmvq_3out_bf16,
     op_q4_0_mmvq_softcap_fp32,
+    op_quantize_q8_32_q4_3x_bf16,
     op_quantize_q8_32_q4_bf16,
     q4_0_embedding,
     q8_32_bytes,
@@ -386,9 +388,43 @@ class PreparedInkling2MiniDecoder:
                 del dests, n0, n1, probs
                 shared_qkv = False
 
-            # 2. QKV + Gate + Rel + Sink projections (M>=256 uses v3.5 shape-adaptive BF16 HMMA + active_m)
+            # 2. QKV + Gate + Rel + Sink projections (M>=256 uses v3.5 shape-adaptive BF16 HMMA + active_m;
+            #    verify M=3..8 uses v9.0 fused 3-output persistent Q4_0 kernel, 1 launch instead of 3!)
             q_width = Hq * D
-            if shared_qkv and T < 256:
+            if (
+                3 <= T <= 8
+                and (H % 256) == 0
+                and (H // 32) * T * 40 <= 30720
+                and pl.wq_gate.bias is None
+                and pl.wk_dv.bias is None
+                and pl.wv_dv.bias is None
+            ):
+                qg = torch.empty((T, pl.wq_gate.out_features), dtype=torch.bfloat16, device=self.device)
+                k_proj = torch.empty((T, pl.wk_dv.out_features), dtype=torch.bfloat16, device=self.device)
+                v_proj = torch.empty((T, pl.wv_dv.out_features), dtype=torch.bfloat16, device=self.device)
+                if shared_qkv:
+                    q8_shared = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                    op_quantize_q8_32_q4_bf16(q_in.contiguous(), q8_shared)
+                    op_q4_0_mmvq_3out_bf16(
+                        pl.wq_gate.qs, pl.wq_gate.scales, q8_shared, qg,
+                        pl.wk_dv.qs, pl.wk_dv.scales, q8_shared, k_proj,
+                        pl.wv_dv.qs, pl.wv_dv.scales, q8_shared, v_proj,
+                        H,
+                    )
+                    del q8_shared
+                else:
+                    q8_q = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                    q8_k = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                    q8_v = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                    op_quantize_q8_32_q4_3x_bf16(q_in.contiguous(), k_in.contiguous(), v_in.contiguous(), q8_q, q8_k, q8_v)
+                    op_q4_0_mmvq_3out_bf16(
+                        pl.wq_gate.qs, pl.wq_gate.scales, q8_q, qg,
+                        pl.wk_dv.qs, pl.wk_dv.scales, q8_k, k_proj,
+                        pl.wv_dv.qs, pl.wv_dv.scales, q8_v, v_proj,
+                        H,
+                    )
+                    del q8_q, q8_k, q8_v
+            elif shared_qkv and T < 256:
                 q8_shared = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
                 op_quantize_q8_32_q4_bf16(q_in.contiguous(), q8_shared)
                 qg = pl.wq_gate(q_in, pre_q8=q8_shared)

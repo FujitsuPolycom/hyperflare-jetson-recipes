@@ -160,9 +160,32 @@ def op_quantize_q8_32_q4_bf16(x: torch.Tensor, out_q8: torch.Tensor) -> None:
     _pq2_q8_ext().quantize_q8_32_q4_bf16(x, out_q8)
 
 
+@torch.library.custom_op("bonsai9b::quantize_q8_32_q4_3x_bf16", mutates_args=("vy0", "vy1", "vy2"))
+def op_quantize_q8_32_q4_3x_bf16(
+    x0: torch.Tensor, x1: torch.Tensor, x2: torch.Tensor,
+    vy0: torch.Tensor, vy1: torch.Tensor, vy2: torch.Tensor,
+) -> None:
+    _pq2_q8_ext().quantize_q8_32_q4_3x_bf16(x0, x1, x2, vy0, vy1, vy2)
+
+
 @torch.library.custom_op("bonsai9b::q4_0_mmvq_bf16", mutates_args=("out",))
 def op_q4_0_mmvq_bf16(qs: torch.Tensor, scales: torch.Tensor, q8: torch.Tensor, out: torch.Tensor, K: int) -> None:
     _pq2_q8_ext().q4_0_mmvq_bf16(qs, scales, q8, out, K)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_mmvq_3out_bf16", mutates_args=("out_q", "out_k", "out_v"))
+def op_q4_0_mmvq_3out_bf16(
+    qs_q: torch.Tensor, sc_q: torch.Tensor, vy_q: torch.Tensor, out_q: torch.Tensor,
+    qs_k: torch.Tensor, sc_k: torch.Tensor, vy_k: torch.Tensor, out_k: torch.Tensor,
+    qs_v: torch.Tensor, sc_v: torch.Tensor, vy_v: torch.Tensor, out_v: torch.Tensor,
+    K: int,
+) -> None:
+    _pq2_q8_ext().q4_0_mmvq_3out_bf16(
+        qs_q, sc_q, vy_q, out_q,
+        qs_k, sc_k, vy_k, out_k,
+        qs_v, sc_v, vy_v, out_v,
+        K,
+    )
 
 
 @torch.library.custom_op("bonsai9b::q4_0_mmvq_softcap_fp32", mutates_args=("out_fp32",))
