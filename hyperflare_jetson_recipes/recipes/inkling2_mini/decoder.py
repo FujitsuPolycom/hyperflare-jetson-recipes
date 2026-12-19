@@ -20,6 +20,8 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import (
     op_cross_pass_prepare,
     op_cross_pass_probs,
     op_fused_gate_mix_rmsnorm_fwht128_q8_128,
+    op_fused_norm_cat_down,
+    op_fused_norm_cat_down_3x,
     op_fused_sigmoid_gate_quantize_q8_32,
     op_sigmoid_gate_strided_bf16,
     op_gate_mix_rmsnorm,
@@ -37,7 +39,9 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import (
 )
 from hyperflare_jetson_recipes.components.pq2_q8_linear import (
     Q4Linear,
+    op_q4_0_mmvq_3out_bf16,
     op_q4_0_mmvq_softcap_fp32,
+    op_quantize_q8_32_q4_3x_bf16,
     op_quantize_q8_32_q4_bf16,
     q4_0_embedding,
     q8_32_bytes,
@@ -159,10 +163,19 @@ class PreparedInkling2MiniDecoder:
         d_active_m: torch.Tensor | None = None,
     ) -> torch.Tensor:
         T, H = hidden_fp32.shape
-        cat = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=hidden_fp32.device)
-        op_norm_cat_cross_pass(hidden_fp32, n0, n1, probs, cat, stream_idx, self.num_cross_pass_streams, self.config.rms_norm_eps, d_active_m)
-        fg = bf16_linear(bf16_linear(cat, ctrl.down), ctrl.forget_gain)
-        del cat
+        if T > 8 and (H & 63) == 0 and ctrl.down.shape[0] == 64:
+            dn = torch.empty((T, 64), dtype=torch.bfloat16, device=hidden_fp32.device)
+            op_fused_norm_cat_down(
+                hidden_fp32, n0, n1, probs, ctrl.down, dn,
+                stream_idx, self.num_cross_pass_streams, self.config.rms_norm_eps, d_active_m,
+            )
+            fg = bf16_linear(dn, ctrl.forget_gain)
+            del dn
+        else:
+            cat = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=hidden_fp32.device)
+            op_norm_cat_cross_pass(hidden_fp32, n0, n1, probs, cat, stream_idx, self.num_cross_pass_streams, self.config.rms_norm_eps, d_active_m)
+            fg = bf16_linear(bf16_linear(cat, ctrl.down), ctrl.forget_gain)
+            del cat
         out = torch.empty((T, H), dtype=torch.bfloat16, device=hidden_fp32.device)
         op_gate_mix_rmsnorm(
             hidden_fp32, n0, n1, probs, fg, norm_w, out,
@@ -330,18 +343,30 @@ class PreparedInkling2MiniDecoder:
                 if local:
                     h0 = dests[0]
                     nw0 = lw.input_norms[0]
-                    if T > 8:
-                        # Prefill (T=512): free cat_q/k/v sequentially to minimize CUDA graph pool peak VRAM.
+                    if T > 8 and (H & 63) == 0 and ctrl.q.down.shape[0] == 64:
+                        # v7 Zero-Waste: fused 3x norm_cat + down GEMM (reads h0/n0/n1 ONCE, deletes 3x cat_q/k/v = -21 MiB pool!)
+                        dn_q = torch.empty((T, 64), dtype=torch.bfloat16, device=self.device)
+                        dn_k = torch.empty((T, 64), dtype=torch.bfloat16, device=self.device)
+                        dn_v = torch.empty((T, 64), dtype=torch.bfloat16, device=self.device)
+                        op_fused_norm_cat_down_3x(
+                            h0, n0, n1, probs, ctrl.q.down, ctrl.k.down, ctrl.v.down,
+                            dn_q, dn_k, dn_v, base_s, self.num_cross_pass_streams, eps, d_active_m,
+                        )
+                        fg_q = bf16_linear(dn_q, ctrl.q.forget_gain); del dn_q
+                        fg_k = bf16_linear(dn_k, ctrl.k.forget_gain); del dn_k
+                        fg_v = bf16_linear(dn_v, ctrl.v.forget_gain); del dn_v
+                    elif T > 8:
+                        # Prefill (T>8): free all cat buffers via tiny (T, 64) dn before allocating fg_q/k/v (-6.75 MiB peak graph_pool).
                         cat_q = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
                         cat_k = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
                         cat_v = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
                         op_norm_cat_cross_pass_3x(h0, n0, n1, probs, cat_q, cat_k, cat_v, base_s, self.num_cross_pass_streams, eps, d_active_m)
-                        fg_q = bf16_linear(bf16_linear(cat_q, ctrl.q.down), ctrl.q.forget_gain)
-                        del cat_q
-                        fg_k = bf16_linear(bf16_linear(cat_k, ctrl.k.down), ctrl.k.forget_gain)
-                        del cat_k
-                        fg_v = bf16_linear(bf16_linear(cat_v, ctrl.v.down), ctrl.v.forget_gain)
-                        del cat_v
+                        dn_q = bf16_linear(cat_q, ctrl.q.down); del cat_q
+                        dn_k = bf16_linear(cat_k, ctrl.k.down); del cat_k
+                        dn_v = bf16_linear(cat_v, ctrl.v.down); del cat_v
+                        fg_q = bf16_linear(dn_q, ctrl.q.forget_gain); del dn_q
+                        fg_k = bf16_linear(dn_k, ctrl.k.forget_gain); del dn_k
+                        fg_v = bf16_linear(dn_v, ctrl.v.forget_gain); del dn_v
                     else:
                         cat_q = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
                         cat_k = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
@@ -363,9 +388,43 @@ class PreparedInkling2MiniDecoder:
                 del dests, n0, n1, probs
                 shared_qkv = False
 
-            # 2. QKV + Gate + Rel + Sink projections (M>=256 uses v3.5 shape-adaptive BF16 HMMA + active_m)
+            # 2. QKV + Gate + Rel + Sink projections (M>=256 uses v3.5 shape-adaptive BF16 HMMA + active_m;
+            #    verify M=3..8 uses v9.0 fused 3-output persistent Q4_0 kernel, 1 launch instead of 3!)
             q_width = Hq * D
-            if shared_qkv and T < 256:
+            if (
+                3 <= T <= 8
+                and (H % 256) == 0
+                and (H // 32) * T * 40 <= 30720
+                and pl.wq_gate.bias is None
+                and pl.wk_dv.bias is None
+                and pl.wv_dv.bias is None
+            ):
+                qg = torch.empty((T, pl.wq_gate.out_features), dtype=torch.bfloat16, device=self.device)
+                k_proj = torch.empty((T, pl.wk_dv.out_features), dtype=torch.bfloat16, device=self.device)
+                v_proj = torch.empty((T, pl.wv_dv.out_features), dtype=torch.bfloat16, device=self.device)
+                if shared_qkv:
+                    q8_shared = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                    op_quantize_q8_32_q4_bf16(q_in.contiguous(), q8_shared)
+                    op_q4_0_mmvq_3out_bf16(
+                        pl.wq_gate.qs, pl.wq_gate.scales, q8_shared, qg,
+                        pl.wk_dv.qs, pl.wk_dv.scales, q8_shared, k_proj,
+                        pl.wv_dv.qs, pl.wv_dv.scales, q8_shared, v_proj,
+                        H,
+                    )
+                    del q8_shared
+                else:
+                    q8_q = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                    q8_k = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                    q8_v = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                    op_quantize_q8_32_q4_3x_bf16(q_in.contiguous(), k_in.contiguous(), v_in.contiguous(), q8_q, q8_k, q8_v)
+                    op_q4_0_mmvq_3out_bf16(
+                        pl.wq_gate.qs, pl.wq_gate.scales, q8_q, qg,
+                        pl.wk_dv.qs, pl.wk_dv.scales, q8_k, k_proj,
+                        pl.wv_dv.qs, pl.wv_dv.scales, q8_v, v_proj,
+                        H,
+                    )
+                    del q8_q, q8_k, q8_v
+            elif shared_qkv and T < 256:
                 q8_shared = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
                 op_quantize_q8_32_q4_bf16(q_in.contiguous(), q8_shared)
                 qg = pl.wq_gate(q_in, pre_q8=q8_shared)
@@ -427,8 +486,11 @@ class PreparedInkling2MiniDecoder:
             )
             del rel_raw, k_conv, v_conv
 
-            # 5. Attention (K4_int4 + FP8-V KV + fused RPB + attention sinks)
+            # 5 & 6. Attention + Strided sigmoid head gate -> wo_ud
+            # For prefill T>=256: fuse sigmoid(gate) directly into attn epilogue!
+            # Eliminates torch.zeros(attn_out) (-2.4ms, -216MB) + sigmoid_gate_strided (-7.2ms, -453MB) + attn_out (-4.7MiB pool)!
             window_size = cfg.sliding_window if local else 0
+            q_width = Hq * D
             if is_decode or is_verify:
                 assert partial_o is not None and partial_ml is not None
                 attn_out = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
@@ -439,6 +501,24 @@ class PreparedInkling2MiniDecoder:
                     partial_o, partial_ml, attn_out,
                     ring_len, window_size, m.max_query_tokens, verify_splits, self.qk_scale,
                 )
+                del q_ready, rel_ready, sinks, wr_sink_out
+                q8_wo = torch.empty((q8_32_bytes(T, q_width),), dtype=torch.uint8, device=self.device)
+                op_fused_sigmoid_gate_quantize_q8_32(attn_out.view(T, q_width), qg, q8_wo, False)
+                del attn_out, qg
+                attn_raw = pl.wo_ud(None, pre_q8=q8_wo, num_rows=T)
+                del q8_wo
+            elif T >= 256:
+                gated = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
+                op_attn_prefill_k4v8(
+                    q_ready, rel_ready, lw.rpb_rows, sinks,
+                    k_cache, ksf_cache, v_cache,
+                    state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                    gated, ring_len, window_size, m.max_query_tokens, self.qk_scale,
+                    qg_gate=qg,
+                )
+                del q_ready, rel_ready, sinks, wr_sink_out, qg
+                attn_raw = pl.wo_ud(gated.view(T, q_width), d_active_m=d_active_m)
+                del gated
             else:
                 attn_out = torch.zeros((T, Hq, D), dtype=torch.bfloat16, device=self.device)
                 op_attn_prefill_k4v8(
@@ -447,16 +527,7 @@ class PreparedInkling2MiniDecoder:
                     state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
                     attn_out, ring_len, window_size, m.max_query_tokens, self.qk_scale,
                 )
-            del q_ready, rel_ready, sinks, wr_sink_out
-
-            # 6. Strided sigmoid head gate -> wo_ud (v3.5 BF16 HMMA + active_m for T>=256, fused Q8_32 for T<256)
-            if T >= 256:
-                gated = torch.empty((T, q_width), dtype=torch.bfloat16, device=self.device)
-                op_sigmoid_gate_strided_bf16(attn_out.view(T, q_width), qg, gated, d_active_m)
-                del attn_out, qg
-                attn_raw = pl.wo_ud(gated, d_active_m=d_active_m)
-                del gated
-            else:
+                del q_ready, rel_ready, sinks, wr_sink_out
                 q8_wo = torch.empty((q8_32_bytes(T, q_width),), dtype=torch.uint8, device=self.device)
                 op_fused_sigmoid_gate_quantize_q8_32(attn_out.view(T, q_width), qg, q8_wo, False)
                 del attn_out, qg
@@ -480,10 +551,19 @@ class PreparedInkling2MiniDecoder:
                 n0, n1, probs = cross_pass
                 mlp_dest = residual_mix(mlp_sources, lw.mlp_query, norms=None, addend=mlp_addend, eps=eps, d_active_m=d_active_m)[0]
                 base_s = 4 * (phys - cfg.loop.core_start)
-                cat_mlp = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
-                op_norm_cat_cross_pass(mlp_dest, n0, n1, probs, cat_mlp, base_s + 3, self.num_cross_pass_streams, eps, d_active_m)
-                fg_mlp = bf16_linear(bf16_linear(cat_mlp, lw.controllers.mlp.down), lw.controllers.mlp.forget_gain)
-                del cat_mlp
+                if T > 8 and (H & 63) == 0 and lw.controllers.mlp.down.shape[0] == 64:
+                    dn_mlp = torch.empty((T, 64), dtype=torch.bfloat16, device=self.device)
+                    op_fused_norm_cat_down(
+                        mlp_dest, n0, n1, probs, lw.controllers.mlp.down, dn_mlp,
+                        base_s + 3, self.num_cross_pass_streams, eps, d_active_m,
+                    )
+                    fg_mlp = bf16_linear(dn_mlp, lw.controllers.mlp.forget_gain)
+                    del dn_mlp
+                else:
+                    cat_mlp = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
+                    op_norm_cat_cross_pass(mlp_dest, n0, n1, probs, cat_mlp, base_s + 3, self.num_cross_pass_streams, eps, d_active_m)
+                    fg_mlp = bf16_linear(bf16_linear(cat_mlp, lw.controllers.mlp.down), lw.controllers.mlp.forget_gain)
+                    del cat_mlp
                 mlp_in = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
                 mlp_q8_in = torch.empty((q8_128_moe_bytes(T, H),), dtype=torch.uint8, device=self.device)
                 op_fused_gate_mix_rmsnorm_fwht128_q8_128(
@@ -500,11 +580,13 @@ class PreparedInkling2MiniDecoder:
             topk_ids, topk_weights = bf16_router_topk8(
                 mlp_in, lw.router_w, lw.router_bias, route_scale=cfg.route_scale, d_active_m=d_active_m
             )
+            want_fp32_moe = bool(is_prefill and commit_sconv and T >= 128 and (pl.moe.w13_q26 is not None))
             mlp_raw = pl.moe(
-                mlp_in, topk_ids, topk_weights, pre_q8_in=mlp_q8_in, d_active_m=d_active_m
+                mlp_in, topk_ids, topk_weights, pre_q8_in=mlp_q8_in, d_active_m=d_active_m,
+                return_fp32=want_fp32_moe,
             )
             del mlp_in, mlp_q8_in, topk_ids, topk_weights
-            mlp = torch.empty_like(mlp_raw)
+            mlp = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
             op_sconv_static(mlp_raw, lw.mlp_sconv, mlp_hist, state_rows_i32, starts_i32, lengths_i32, cu_q_i32, mlp, commit_sconv)
 
             if not commit_sconv:

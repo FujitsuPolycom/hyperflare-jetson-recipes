@@ -140,8 +140,12 @@ class Inkling2MiniParameters(RecipeParameters):
         chunk = context.root.prefill_chunk
         extra_ring_bytes = 40 * (chunk - 128) * 1600
         extra_graph_bytes = 0
-        if chunk >= 512:
-            # H1_BF16 frees -3.3 MiB q8_32; +8 MiB above chunk=384 covers M=512 transient scratch cleanly.
+        if chunk >= 1024:
+            extra_graph_bytes = 48 << 20
+        elif chunk >= 768:
+            extra_graph_bytes = 36 << 20
+        elif chunk >= 512:
+            # H1_BF16 + v6 fused W13 (no inter_sorted) covers M=512 transient scratch cleanly.
             extra_graph_bytes = 24 << 20
         elif chunk >= 384:
             extra_graph_bytes = 16 << 20
@@ -164,7 +168,7 @@ def _default_parameters() -> Inkling2MiniParameters:
     return RECIPE.parameters
 
 
-_SPARSE_SPECULATIVE_WIDTHS = (1, 2, 4, 8)
+_SPARSE_SPECULATIVE_WIDTHS = (1, 2, 4, 6, 8)
 
 
 @dataclass(frozen=True)
@@ -379,7 +383,13 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         **({} if not vision_enabled else {**vision_inputs.buffers(), **vision_prefill.buffers()}),
     )
 
-    prefill_sizes = (config.prefill_chunk_size,)
+    # Export hybrid prefill ladder largest-first so smaller buckets reuse graph_pool slabs with zero fragmentation.
+    if config.prefill_chunk_size > 512:
+        prefill_sizes = (config.prefill_chunk_size, 128)
+    elif config.prefill_chunk_size >= 512:
+        prefill_sizes = (config.prefill_chunk_size, 64)
+    else:
+        prefill_sizes = (config.prefill_chunk_size,)
     batch_sizes = batch_capacities(config.max_active)
     forwards, signatures = {}, {}
     forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")

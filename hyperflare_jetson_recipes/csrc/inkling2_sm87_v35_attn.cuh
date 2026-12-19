@@ -70,6 +70,7 @@ __device__ __forceinline__ int select_eff_splits_v35(
 template <typename KernelT>
 static inline void ensure_dyn_smem_v35(KernelT kern, int smem_bytes) {
     if (smem_bytes > 49152) {
+        cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     }
 }
@@ -540,8 +541,9 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
             }
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                s0[j] = (s0[j] > -1e20f) ? exp2f(s0[j] - m0) : 0.0f;
-                s1[j] = (s1[j] > -1e20f) ? exp2f(s1[j] - m0) : 0.0f;
+                // Masked entries are -1e30f and m0 > -1e20f, so exp2f(-1e30f - m0) == 0.0f exact in FTZ.
+                s0[j] = exp2f(s0[j] - m0);
+                s1[j] = exp2f(s1[j] - m0);
                 lb0 += s0[j] + s1[j];
             }
         } else {
@@ -714,7 +716,7 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
 template <int G, int WARPS, int BK>
 struct PrefillV35SmemLayout {
     static constexpr int Q_ROWS = WARPS * 16;
-    static constexpr int RPB_ROWS = (WARPS == 8) ? (BK + 48) : ((WARPS == 6) ? (BK + 40) : (BK + 32));
+    static constexpr int RPB_ROWS = (WARPS == 8) ? (BK + 52) : ((WARPS == 6) ? (BK + 40) : (BK + 32));
 
     uint4 sm_q[Q_ROWS][16];
     uint4 sm_rel[Q_ROWS][2];
@@ -755,13 +757,15 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     const int64_t sink_stride,
     const int window_size,
     const int rel_extent,
-    const float qk_scale
+    const float qk_scale,
+    const __nv_bfloat16 * __restrict__ qg_gate = nullptr // optional [T, 2*H_q*128] for fused sigmoid head-gate epilogue
 ) {
-    static_assert(BK == 32, "PREFILL_MODE=1 uses BK=32");
+    static_assert(BK == 32 || BK == 64, "PREFILL_MODE=1 uses BK=32 or BK=64");
     static_assert(WARPS == 4 || WARPS == 6 || WARPS == 8, "WARPS must be 4, 6, or 8");
     using SmemT = PrefillV35SmemLayout<G, WARPS, BK>;
     constexpr int Q_ROWS = WARPS * 16;
     constexpr int NT = BK / 8;
+    constexpr int K16 = BK / 16;
     constexpr int CTA_THR = WARPS * 32;
     constexpr float LOG2E = 1.4426950408889634f;
     const float qk_scale_log2e = qk_scale * LOG2E;
@@ -889,8 +893,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             }
             cp_async_cg_16(&rs.v[ki][c8], gptr, valid);
         }
-        if (threadIdx.x < BK) {
-            const int ki = threadIdx.x;
+        for (int ki = threadIdx.x; ki < BK; ki += CTA_THR) {
             const bool valid = (kb_t + ki < k_end);
             const uint8_t * gptr = ksf_cache;
             if (valid) {
@@ -962,22 +965,15 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 const int qc = 2 * ks + (lane >> 4);
                 ldmatrix_m8n8x4(qa, &sm.sm_q[qr][qc ^ (qr & 7)]);
             }
-            uint32_t kb0[4];
-            {
-                const int kr = ((lane & 16) >> 1) + (lane & 7);
+#pragma unroll
+            for (int ksub = 0; ksub < K16; ++ksub) {
+                uint32_t kbv[4];
+                const int kr = ksub * 16 + ((lane & 16) >> 1) + (lane & 7);
                 const int kc = 2 * ks + ((lane & 8) >> 3);
-                ldmatrix_m8n8x4(kb0, &sm.sm_k[kr][kc ^ (kr & 7)]);
-            }
-            mma_m16n8k16_bf16(s0[0], s1[0], s2[0], s3[0], qa[0], qa[1], qa[2], qa[3], kb0[0], kb0[1], s0[0], s1[0], s2[0], s3[0]);
-            mma_m16n8k16_bf16(s0[1], s1[1], s2[1], s3[1], qa[0], qa[1], qa[2], qa[3], kb0[2], kb0[3], s0[1], s1[1], s2[1], s3[1]);
-
-            if constexpr (BK == 32) {
-                uint32_t kb1[4];
-                const int kr = 16 + ((lane & 16) >> 1) + (lane & 7);
-                const int kc = 2 * ks + ((lane & 8) >> 3);
-                ldmatrix_m8n8x4(kb1, &sm.sm_k[kr][kc ^ (kr & 7)]);
-                mma_m16n8k16_bf16(s0[2], s1[2], s2[2], s3[2], qa[0], qa[1], qa[2], qa[3], kb1[0], kb1[1], s0[2], s1[2], s2[2], s3[2]);
-                mma_m16n8k16_bf16(s0[3], s1[3], s2[3], s3[3], qa[0], qa[1], qa[2], qa[3], kb1[2], kb1[3], s0[3], s1[3], s2[3], s3[3]);
+                ldmatrix_m8n8x4(kbv, &sm.sm_k[kr][kc ^ (kr & 7)]);
+                const int j0 = ksub * 2;
+                mma_m16n8k16_bf16(s0[j0  ], s1[j0  ], s2[j0  ], s3[j0  ], qa[0], qa[1], qa[2], qa[3], kbv[0], kbv[1], s0[j0  ], s1[j0  ], s2[j0  ], s3[j0  ]);
+                mma_m16n8k16_bf16(s0[j0+1], s1[j0+1], s2[j0+1], s3[j0+1], qa[0], qa[1], qa[2], qa[3], kbv[2], kbv[3], s0[j0+1], s1[j0+1], s2[j0+1], s3[j0+1]);
             }
         }
 
@@ -1098,8 +1094,9 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             }
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                s0[j] = (s0[j] > -1e20f) ? exp2f(s0[j] - m0) : 0.0f;
-                s1[j] = (s1[j] > -1e20f) ? exp2f(s1[j] - m0) : 0.0f;
+                // Masked entries are -1e30f and m0 > -1e20f, so exp2f(-1e30f - m0) == 0.0f exact in FTZ.
+                s0[j] = exp2f(s0[j] - m0);
+                s1[j] = exp2f(s1[j] - m0);
                 lb0 += s0[j] + s1[j];
             }
         } else {
@@ -1110,12 +1107,11 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         lb0 += __shfl_xor_sync(0xFFFFFFFFu, lb0, 2, 4);
         if (act0) l0 += lb0;
 
-        const uint32_t pa0_0 = pack_bf16x2_rn(s0[0], s1[0]);
-        const uint32_t pa2_0 = pack_bf16x2_rn(s0[1], s1[1]);
-        uint32_t pa0_1 = 0u, pa2_1 = 0u;
-        if constexpr (BK == 32) {
-            pa0_1 = pack_bf16x2_rn(s0[2], s1[2]);
-            pa2_1 = pack_bf16x2_rn(s0[3], s1[3]);
+        uint32_t pa0[K16], pa2[K16];
+#pragma unroll
+        for (int ksub = 0; ksub < K16; ++ksub) {
+            pa0[ksub] = pack_bf16x2_rn(s0[ksub * 2], s1[ksub * 2]);
+            pa2[ksub] = pack_bf16x2_rn(s0[ksub * 2 + 1], s1[ksub * 2 + 1]);
         }
 
         rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1, 4));
@@ -1134,8 +1130,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             }
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                s2[j] = (s2[j] > -1e20f) ? exp2f(s2[j] - m1) : 0.0f;
-                s3[j] = (s3[j] > -1e20f) ? exp2f(s3[j] - m1) : 0.0f;
+                s2[j] = exp2f(s2[j] - m1);
+                s3[j] = exp2f(s3[j] - m1);
                 lb1 += s2[j] + s3[j];
             }
         } else {
@@ -1146,12 +1142,11 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         lb1 += __shfl_xor_sync(0xFFFFFFFFu, lb1, 2, 4);
         if (act1) l1 += lb1;
 
-        const uint32_t pa1_0 = pack_bf16x2_rn(s2[0], s3[0]);
-        const uint32_t pa3_0 = pack_bf16x2_rn(s2[1], s3[1]);
-        uint32_t pa1_1 = 0u, pa3_1 = 0u;
-        if constexpr (BK == 32) {
-            pa1_1 = pack_bf16x2_rn(s2[2], s3[2]);
-            pa3_1 = pack_bf16x2_rn(s2[3], s3[3]);
+        uint32_t pa1[K16], pa3[K16];
+#pragma unroll
+        for (int ksub = 0; ksub < K16; ++ksub) {
+            pa1[ksub] = pack_bf16x2_rn(s2[ksub * 2], s3[ksub * 2]);
+            pa3[ksub] = pack_bf16x2_rn(s2[ksub * 2 + 1], s3[ksub * 2 + 1]);
         }
 
         if (ring_len > 0) {
@@ -1161,27 +1156,21 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
 
 #pragma unroll
         for (int nbp = 0; nbp < 8; ++nbp) {
-            const int vr0 = lane & 15;
             const int vc = 2 * nbp + (lane >> 4);
-            uint32_t vb0[4];
-            ldmatrix_m8n8x4_trans(vb0, &sm.sm_v[vr0][vc ^ (vr0 & 7)]);
             const int nb0 = 2 * nbp;
             const int nb1 = nb0 + 1;
-            mma_m16n8k16_bf16(o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w,
-                              pa0_0, pa1_0, pa2_0, pa3_0, vb0[0], vb0[1],
-                              o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w);
-            mma_m16n8k16_bf16(o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w,
-                              pa0_0, pa1_0, pa2_0, pa3_0, vb0[2], vb0[3],
-                              o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w);
-            uint32_t vb1[4];
-            const int vr1 = 16 + vr0;
-            ldmatrix_m8n8x4_trans(vb1, &sm.sm_v[vr1][vc ^ (vr1 & 7)]);
-            mma_m16n8k16_bf16(o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w,
-                              pa0_1, pa1_1, pa2_1, pa3_1, vb1[0], vb1[1],
-                              o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w);
-            mma_m16n8k16_bf16(o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w,
-                              pa0_1, pa1_1, pa2_1, pa3_1, vb1[2], vb1[3],
-                              o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w);
+#pragma unroll
+            for (int ksub = 0; ksub < K16; ++ksub) {
+                const int vr = ksub * 16 + (lane & 15);
+                uint32_t vb[4];
+                ldmatrix_m8n8x4_trans(vb, &sm.sm_v[vr][vc ^ (vr & 7)]);
+                mma_m16n8k16_bf16(o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w,
+                                  pa0[ksub], pa1[ksub], pa2[ksub], pa3[ksub], vb[0], vb[1],
+                                  o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w);
+                mma_m16n8k16_bf16(o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w,
+                                  pa0[ksub], pa1[ksub], pa2[ksub], pa3[ksub], vb[2], vb[3],
+                                  o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w);
+            }
         }
 
         if (kb + BK < k_end) cp_async_wait<0>();
@@ -1206,19 +1195,41 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     if (lv0_e) {
         const float inv0 = 1.0f / l0;
         __nv_bfloat16 * dst0 = out + ((int64_t)tok0_e * H_q + h0_e) * 128;
+        if (qg_gate != nullptr) {
+            const __nv_bfloat16 * gp0 = qg_gate + ((int64_t)tok0_e * (2 * H_q) + H_q + h0_e) * 128;
 #pragma unroll
-        for (int nb = 0; nb < 16; ++nb) {
-            *reinterpret_cast<uint32_t *>(dst0 + nb * 8 + 2 * tid_e) =
-                pack_bf16x2_rn(o_acc[nb].x * inv0, o_acc[nb].y * inv0);
+            for (int nb = 0; nb < 16; ++nb) {
+                const float2 xf = __bfloat1622float2(__floats2bfloat162_rn(o_acc[nb].x * inv0, o_acc[nb].y * inv0));
+                const float2 gf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162 *>(gp0 + nb * 8 + 2 * tid_e)));
+                *reinterpret_cast<uint32_t *>(dst0 + nb * 8 + 2 * tid_e) =
+                    pack_bf16x2_rn(xf.x / (1.0f + __expf(-gf.x)), xf.y / (1.0f + __expf(-gf.y)));
+            }
+        } else {
+#pragma unroll
+            for (int nb = 0; nb < 16; ++nb) {
+                *reinterpret_cast<uint32_t *>(dst0 + nb * 8 + 2 * tid_e) =
+                    pack_bf16x2_rn(o_acc[nb].x * inv0, o_acc[nb].y * inv0);
+            }
         }
     }
     if (lv1_e) {
         const float inv1 = 1.0f / l1;
         __nv_bfloat16 * dst1 = out + ((int64_t)tok1_e * H_q + h1_e) * 128;
+        if (qg_gate != nullptr) {
+            const __nv_bfloat16 * gp1 = qg_gate + ((int64_t)tok1_e * (2 * H_q) + H_q + h1_e) * 128;
 #pragma unroll
-        for (int nb = 0; nb < 16; ++nb) {
-            *reinterpret_cast<uint32_t *>(dst1 + nb * 8 + 2 * tid_e) =
-                pack_bf16x2_rn(o_acc[nb].z * inv1, o_acc[nb].w * inv1);
+            for (int nb = 0; nb < 16; ++nb) {
+                const float2 xf = __bfloat1622float2(__floats2bfloat162_rn(o_acc[nb].z * inv1, o_acc[nb].w * inv1));
+                const float2 gf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162 *>(gp1 + nb * 8 + 2 * tid_e)));
+                *reinterpret_cast<uint32_t *>(dst1 + nb * 8 + 2 * tid_e) =
+                    pack_bf16x2_rn(xf.x / (1.0f + __expf(-gf.x)), xf.y / (1.0f + __expf(-gf.y)));
+            }
+        } else {
+#pragma unroll
+            for (int nb = 0; nb < 16; ++nb) {
+                *reinterpret_cast<uint32_t *>(dst1 + nb * 8 + 2 * tid_e) =
+                    pack_bf16x2_rn(o_acc[nb].z * inv1, o_acc[nb].w * inv1);
+            }
         }
     }
 }
