@@ -3450,12 +3450,14 @@ void inkling2_attn_prefill_k4v8(
         ? reinterpret_cast<const __nv_bfloat16 *>(qg_gate_opt->data_ptr())
         : nullptr;
 
-    // v6 Prefill K4V8 Flash-Attention: W=8, BK=64 (96.6 KB SMEM, 186 regs, 0 spills, -21.5% faster!) for max_q >= 64
-    constexpr int W = 8;
-    constexpr int Q_ROWS = W * 16;
-    dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
-    if (max_q_len >= 64) {
+    // v11 Prefill K4V8 Flash-Attention:
+    //   - max_q_len <= 128 (tail prefill): W=4, BK=32 (49.7 KiB -> 2 CTAs/SM, 2x CTAs, -20%..-45% faster!)
+    //   - max_q_len >  128 (bulk prefill): W=8, BK=64 (98.9 KiB -> 1 CTA/SM, halves K/V DRAM reads & dequant!)
+    if (max_q_len > 128) {
+        constexpr int W = 8;
         constexpr int BK = 64;
+        constexpr int Q_ROWS = W * 16;
+        dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
         constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK>);
         auto kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 1>;
         inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
@@ -3465,7 +3467,10 @@ void inkling2_attn_prefill_k4v8(
             (int)window_size, rel_extent, (float)qk_scale, qgp
         );
     } else {
+        constexpr int W = 4;
         constexpr int BK = 32;
+        constexpr int Q_ROWS = W * 16;
+        dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
         constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK>);
         auto kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 2>;
         inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
@@ -3517,16 +3522,18 @@ void inkling2_attn_verify_k4v8(
     float * pop        = partial_o.data_ptr<float>();
     auto * pmlp        = reinterpret_cast<float2 *>(partial_ml.data_ptr());
 
-    // v3.5 Production Winner #1: Rev 2 unanimous champion VERIFY_MODE=7 (v35_k8_bk16_async, gs=2, ls=2)
-    // Covers ALL w in {1, 2, 4, 8} (global + local SWA) with 0 spills & -91.7% partial_o DRAM traffic.
-    const int launch_splits = (partial_o.is_contiguous() && partial_ml.is_contiguous() && num_splits >= 2)
-        ? 2 : (int)num_splits;
-    auto launch_m7 = [&](auto tag_bq, auto tag_qw, auto tag_kw) {
+    // v11 Production Winner: 2 CTAs/SM (SMEM <= 50.5 KiB, 128 regs, 0 B spills, splits=4 -> 16 CTAs on 8 SMs)
+    // with 2-stage K+V cp.async overlap (ASYNC2) and Auto-TailSkip warp_active / warp_has_v1 early exit.
+    const int launch_splits = (partial_o.is_contiguous() && partial_ml.is_contiguous() && num_splits >= 4)
+        ? 4 : (int)num_splits;
+    auto launch_m7 = [&](auto tag_bq, auto tag_qw, auto tag_kw, auto tag_a2, auto tag_tp) {
         constexpr int BQ = decltype(tag_bq)::value;
         constexpr int QW = decltype(tag_qw)::value;
         constexpr int KW = decltype(tag_kw)::value;
-        constexpr int SMEM = (int)sizeof(inkling2_sm87::VerifyV35SmemLayout<3, BQ, QW, KW>);
-        auto kern = inkling2_sm87::inkling2_attn_verify_k4v8_v35_kernel<3, BQ, QW, KW, 2>;
+        constexpr bool A2 = decltype(tag_a2)::value;
+        constexpr bool TP = decltype(tag_tp)::value;
+        constexpr int SMEM = (int)sizeof(inkling2_sm87::VerifyV35SmemLayout<3, BQ, QW, KW, A2, TP>);
+        auto kern = inkling2_sm87::inkling2_attn_verify_k4v8_v35_kernel<3, BQ, QW, KW, 2, A2, TP>;
         inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
         dim3 grid((unsigned)((max_q_len + BQ - 1) / BQ), (unsigned)H_kv, (unsigned)(B * launch_splits));
         kern<<<grid, QW * KW * 32, SMEM, stream>>>(
@@ -3537,11 +3544,13 @@ void inkling2_attn_verify_k4v8(
         );
     };
     if (max_q_len <= 2) {
-        launch_m7(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{});
+        launch_m7(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{});
     } else if (max_q_len <= 4) {
-        launch_m7(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{});
+        launch_m7(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{});
+    } else if (max_q_len <= 6) {
+        launch_m7(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{});
     } else {
-        launch_m7(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
+        launch_m7(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{});
     }
     inkling2_sm87::inkling2_attn_verify_merge_v2_kernel<<<(T * H_q + 3) / 4, 128, 0, stream>>>(
         pop, pmlp, cuqp, reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),

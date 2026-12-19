@@ -675,9 +675,9 @@ class Q4Linear:
         K = self.in_features
         N = self.out_features
         if self.use_hmma_prefill:
-            # v7 Zero-Waste: 128x128 1x8w st2 mb2 GROUP_M=2 hits 8.6-8.95 TF across all M>=256 shapes,
-            # beating dequant+cuBLAS by 30-40ms while eliminating 4.27 GB DRAM round-trips & 14 MiB graph_pool!
-            if q8 is None and M >= 256 and K <= 3072:
+            # v7/v11 Zero-Waste: 128x128 1x8w st2 mb2 GROUP_M=2 hits 8.6-8.95 TF across all M>=128 shapes,
+            # beating q8_32+TC by 11.6ms at M=128 and dequant+cuBLAS by 30-40ms at M=768 with d_active_m early-exit!
+            if q8 is None and M >= 128 and K <= 3072:
                 assert x is not None
                 out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
                 op_q4_0_hmma_bf16(self.qs, self.scales, x.contiguous(), out, self.bias, K, d_active_m)

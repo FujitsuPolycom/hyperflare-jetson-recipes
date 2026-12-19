@@ -254,8 +254,8 @@ class PreparedInkling2MiniDecoder:
         is_verify = (self.mode == "verify")
         is_prefill = (self.mode == "prefill")
         commit_sconv = not is_verify
-        # v3.5 Production Winner #1: VERIFY_MODE=7 (v35_k8_bk16_async, gs=2, ls=2) handles w in {1,2,4,8}
-        verify_splits = 2
+        # v11 Production Winner: VERIFY_MODE=7 (2 CTAs/SM 2-stage K+V cp.async + warp_active skip, splits=4)
+        verify_splits = 4
 
         state_rows_i32 = m.state_rows.to(torch.int32).contiguous()
         starts_i32 = m.starts.to(torch.int32).contiguous()
@@ -411,7 +411,7 @@ class PreparedInkling2MiniDecoder:
                 del dests, n0, n1, probs
                 shared_qkv = False
 
-            # 2. QKV + Gate + Rel + Sink projections (M>=256 uses v3.5 shape-adaptive BF16 HMMA + active_m;
+            # 2. QKV + Gate + Rel + Sink projections (M>=128 uses v7/v11 shape-adaptive BF16 HMMA + active_m;
             #    verify M=3..8 uses v9.0 fused 3-output persistent Q4_0 kernel, 1 launch instead of 3!)
             q_width = Hq * D
             if (
@@ -447,7 +447,7 @@ class PreparedInkling2MiniDecoder:
                         H,
                     )
                     del q8_q, q8_k, q8_v
-            elif shared_qkv and T < 256:
+            elif shared_qkv and T < 128:
                 q8_shared = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
                 op_quantize_q8_32_q4_bf16(q_in.contiguous(), q8_shared)
                 qg = pl.wq_gate(q_in, pre_q8=q8_shared)
@@ -510,8 +510,8 @@ class PreparedInkling2MiniDecoder:
             del rel_raw, k_conv, v_conv
 
             # 5 & 6. Attention + Strided sigmoid head gate -> wo_ud
-            # For prefill T>=256: fuse sigmoid(gate) directly into attn epilogue!
-            # Eliminates torch.zeros(attn_out) (-2.4ms, -216MB) + sigmoid_gate_strided (-7.2ms, -453MB) + attn_out (-4.7MiB pool)!
+            # For prefill T>=128: fuse sigmoid(gate) directly into attn epilogue!
+            # Eliminates torch.zeros(attn_out) + sigmoid_gate_strided + attn_out pool buffer!
             window_size = cfg.sliding_window if local else 0
             q_width = Hq * D
             if is_decode or is_verify:
@@ -530,7 +530,7 @@ class PreparedInkling2MiniDecoder:
                 del attn_out, qg
                 attn_raw = pl.wo_ud(None, pre_q8=q8_wo, num_rows=T)
                 del q8_wo
-            elif T >= 256:
+            elif T >= 128:
                 gated = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
                 op_attn_prefill_k4v8(
                     q_ready, rel_ready, lw.rpb_rows, sinks,

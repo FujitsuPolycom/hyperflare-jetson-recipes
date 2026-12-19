@@ -558,9 +558,19 @@ def _calibrate_tailskip_cutoff(
                     del mp
                     torch.cuda.empty_cache()
 
-            # 1. Verify-decoder-only baseline slope.
+            # 1. Verify-decoder-only baseline slope (pass realistic random distinct rows when --offload-embed-disk is active
+            #    so MoE routing spreads across distinct experts rather than collapsing all tokens onto the same 8 experts).
+            if cand.weights.embed is None:
+                _cal_gen = torch.Generator(device="cpu").manual_seed(1337)
+                cal_verify_embed = (torch.randn((p_cal, cfg.hidden), generator=_cal_gen, dtype=torch.float32) * 0.1).to(
+                    device=device, dtype=torch.bfloat16
+                )
+                cal_draft_embed = cal_verify_embed[:1].contiguous()
+            else:
+                cal_verify_embed = None
+                cal_draft_embed = None
             t_verify_floor, t_verify_full = _time_disposable(
-                lambda: verify_decoder(cal_meta, return_verify_extras=False),
+                lambda: verify_decoder(cal_meta, return_verify_extras=False, precomputed_embed=cal_verify_embed),
                 _set_verify_len,
             )
 
@@ -617,7 +627,7 @@ def _calibrate_tailskip_cutoff(
                     kf.copy_(one_i32 if idx < active_drafts else zero_i32)
 
             def _full_round_cal_step() -> None:
-                base_logits, pos_hidden, rnn_ctx = cand.draft(draft_meta)
+                base_logits, pos_hidden, rnn_ctx = cand.draft(draft_meta, precomputed_pending_embed=cal_draft_embed)
                 rnn_state = torch.zeros((1, dc.markov_rank), dtype=torch.bfloat16, device=device)
                 markov_token = full_tokens[:1]
                 prop_scratch = {
@@ -690,7 +700,7 @@ def _calibrate_tailskip_cutoff(
                     del top64_scratch, top64_cand_keys, top64_cand_vals, shortlist_scores, shortlist_ids
                 del step_logits, prop_scratch, base_logits, pos_hidden, rnn_ctx, rnn_state, fixed_all, rnn_ctx_rep
 
-                _, logits = verify_decoder(cal_meta, return_verify_extras=False)
+                _, logits = verify_decoder(cal_meta, return_verify_extras=False, precomputed_embed=cal_verify_embed)
                 target_scratch = cand._role_scratch("target", device)
                 cand.target_dist.run(
                     target_scratch,

@@ -228,7 +228,7 @@ class PreparedDSparkContext:
 
         d_active_m = (
             metadata.live_counts[:1].to(torch.int32).contiguous()
-            if (auxiliary.shape[0] >= 256 and metadata.lengths.shape[0] == 1)
+            if (auxiliary.shape[0] >= 128 and metadata.lengths.shape[0] == 1)
             else None
         )
         kv_layers = []

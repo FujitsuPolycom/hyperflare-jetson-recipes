@@ -491,7 +491,7 @@ class PTQ1MoE:
                     q8_in, inter_bf16, q8_inter, down_slot, out, skip_q,
                 )
                 return out
-            if M >= 256:
+            if M >= 128:
                 max_t16, max_t32, max_t64 = moe_max_adaptive_tiles_3b(M, K_top, self.num_experts)
                 t64_expert = torch.empty((max_t64,), dtype=torch.int32, device=device)
                 t64_start = torch.empty((max_t64,), dtype=torch.int32, device=device)
@@ -508,7 +508,7 @@ class PTQ1MoE:
             t32_len = torch.empty((max_t32,), dtype=torch.int32, device=device)
             q8_in_tc = pre_q8_in if skip_q else torch.empty((q8_128_moe_bytes(M, H),), dtype=torch.uint8, device=device)
             use_v6_fused = (
-                M >= 256
+                M >= 128
                 and self.use_fwht128
                 and self.signs_down is not None
                 and (I % 128 == 0)
