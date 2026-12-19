@@ -204,14 +204,16 @@ class PreparedBonsai9BDecoder:
         )
 
         delta = None
+        is_prefill = self.tokens > 16 and self.rows == 1
+        d_active_m = metadata.live_counts[:1].to(torch.int32).contiguous() if is_prefill else None
         use_rrms_fused = hidden_signs is not None and (self.tokens <= 16 or cfg.hidden % 512 == 0)
         for ops in self.layer_ops:
             lw: Bonsai9BLayerWeights = ops["w"]
             if use_rrms_fused:
                 rrms = torch.empty((self.tokens,), dtype=torch.float32, device=self.device)
-                op_fused_add_rrms_bf16(hidden, delta, rrms, float(cfg.rms_norm_eps))
+                op_fused_add_rrms_bf16(hidden, delta, rrms, float(cfg.rms_norm_eps), d_active_m)
                 q8_in = torch.empty((q8_128_pq2_bytes(self.tokens, cfg.hidden),), dtype=torch.uint8, device=self.device)
-                op_fused_norm_fwht_4096_q8_128_bf16(hidden, rrms, lw.attn_norm, hidden_signs, q8_in)
+                op_fused_norm_fwht_4096_q8_128_bf16(hidden, rrms, lw.attn_norm, hidden_signs, q8_in, d_active_m)
                 bf16_in = None
                 normed = hidden
             else:
@@ -225,16 +227,16 @@ class PreparedBonsai9BDecoder:
                 q8_in, bf16_in = self._rotate_and_quantize(normed, hidden_signs)
 
             if lw.kind == "linear_attention":
-                qkvz = ops["attn_qkvz"](normed, pre_rotated_q8=q8_in, pre_rotated_bf16=bf16_in)
+                qkvz = ops["attn_qkvz"](normed, pre_rotated_q8=q8_in, pre_rotated_bf16=bf16_in, d_active_m=d_active_m)
                 qkv = qkvz[:, :gdn_qkv_w]
                 z = qkvz[:, gdn_qkv_w:]
                 ab = torch.empty((self.tokens, 2 * v_heads), dtype=torch.bfloat16, device=self.device)
                 if use_rrms_fused:
                     op_small_q8_g128_gemv_norm(
-                        hidden, rrms, lw.attn_norm, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab
+                        hidden, rrms, lw.attn_norm, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab, d_active_m
                     )
                 else:
-                    op_small_q8_g128_gemv(normed, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab)
+                    op_small_q8_g128_gemv(normed, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab, d_active_m)
                 alpha = ab[:, :v_heads]
                 beta = ab[:, v_heads:]
                 conv_state, ssm_state = self.pool.recurrent(ops["gdn_layer_idx"])
@@ -259,6 +261,7 @@ class PreparedBonsai9BDecoder:
                     spec_records=spec_records,
                     layer_index=lw.index,
                     return_raw_gdn_out=use_fused_gdn_q8,
+                    d_active_m=d_active_m,
                 )
                 if use_fused_gdn_q8:
                     gdn_q8 = torch.empty(
@@ -270,14 +273,15 @@ class PreparedBonsai9BDecoder:
                     op_fused_gdn_norm_gate_perm_fwht_4096_q8_128(
                         gdn_res, z_src, lw.ssm_norm, ssm_out_op.signs, gdn_q8,
                         float(cfg.rms_norm_eps), v_heads, cfg.ssm_num_k_heads, cfg.gdn_v_grouped,
+                        d_active_m,
                     )
-                    attn_out = ssm_out_op(gdn_buf.view(self.tokens, -1), pre_rotated_q8=gdn_q8)
+                    attn_out = ssm_out_op(gdn_buf.view(self.tokens, -1), pre_rotated_q8=gdn_q8, d_active_m=d_active_m)
                     del gdn_q8
                 else:
-                    attn_out = ssm_out_op(gdn_res)
+                    attn_out = ssm_out_op(gdn_res, d_active_m=d_active_m)
                 del qkvz, qkv, z, ab, alpha, beta, conv_out, gdn_buf, gdn_res
             else:
-                qkv_all = ops["attn_qkv"](normed, pre_rotated_q8=q8_in, pre_rotated_bf16=bf16_in)
+                qkv_all = ops["attn_qkv"](normed, pre_rotated_q8=q8_in, pre_rotated_bf16=bf16_in, d_active_m=d_active_m)
                 attn_layer_idx = ops["attn_layer_idx"]
                 trunk_kv_u8 = self.pool.pages["trunk_kv"]
                 attn_q = torch.empty((self.tokens, cfg.num_heads, cfg.head_dim), dtype=torch.bfloat16, device=self.device)
@@ -317,23 +321,23 @@ class PreparedBonsai9BDecoder:
                         dtype=torch.uint8,
                         device=self.device,
                     )
-                    op_fused_attn_sigmoid_gate_fwht_4096_q8_128(attended, attn_gate, attn_out_op.signs, attn_q8)
-                    attn_out = attn_out_op(attn_gate, pre_rotated_q8=attn_q8)
+                    op_fused_attn_sigmoid_gate_fwht_4096_q8_128(attended, attn_gate, attn_out_op.signs, attn_q8, d_active_m)
+                    attn_out = attn_out_op(attn_gate, pre_rotated_q8=attn_q8, d_active_m=d_active_m)
                     del attn_q8
                 else:
                     attn_gated = torch.empty((self.tokens, cfg.num_heads * cfg.head_dim), dtype=torch.bfloat16, device=self.device)
                     op_fused_attn_sigmoid_gate_bf16(attended, attn_gate, attn_gated)
-                    attn_out = attn_out_op(attn_gated)
+                    attn_out = attn_out_op(attn_gated, d_active_m=d_active_m)
                     del attn_gated
                 del attn_gate, attn_out_buf, attended
             del normed, q8_in, bf16_in
 
             if use_rrms_fused:
                 rrms_f = torch.empty((self.tokens,), dtype=torch.float32, device=self.device)
-                op_fused_add_rrms_bf16(hidden, attn_out, rrms_f, float(cfg.rms_norm_eps))
+                op_fused_add_rrms_bf16(hidden, attn_out, rrms_f, float(cfg.rms_norm_eps), d_active_m)
                 q8_f = torch.empty((q8_128_pq2_bytes(self.tokens, cfg.hidden),), dtype=torch.uint8, device=self.device)
-                op_fused_norm_fwht_4096_q8_128_bf16(hidden, rrms_f, lw.post_attn_norm, hidden_signs, q8_f)
-                swiglu_out = ops["ffn_swiglu"](hidden, pre_rotated_q8=q8_f)
+                op_fused_norm_fwht_4096_q8_128_bf16(hidden, rrms_f, lw.post_attn_norm, hidden_signs, q8_f, d_active_m)
+                swiglu_out = ops["ffn_swiglu"](hidden, pre_rotated_q8=q8_f, d_active_m=d_active_m)
                 del rrms_f, q8_f
             else:
                 ffn_in = fused_add_rmsnorm(
@@ -344,10 +348,10 @@ class PreparedBonsai9BDecoder:
                     cfg.rms_norm_eps,
                 )
                 q8_f, bf16_f = self._rotate_and_quantize(ffn_in, hidden_signs)
-                swiglu_out = ops["ffn_swiglu"](ffn_in, pre_rotated_q8=q8_f, pre_rotated_bf16=bf16_f)
+                swiglu_out = ops["ffn_swiglu"](ffn_in, pre_rotated_q8=q8_f, pre_rotated_bf16=bf16_f, d_active_m=d_active_m)
                 del ffn_in, q8_f, bf16_f
             del attn_out
-            delta = ops["ffn_down"](swiglu_out)
+            delta = ops["ffn_down"](swiglu_out, d_active_m=d_active_m)
             del swiglu_out
 
             if auxiliary is not None and lw.index in self._tap_cols:

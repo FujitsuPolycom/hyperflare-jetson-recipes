@@ -40,55 +40,70 @@ def q8_32_bytes(M: int, K: int) -> int:
 
 
 @torch.library.custom_op("bonsai9b::fwht_4096_bf16", mutates_args=("dst",))
-def op_fwht_4096_bf16(src: torch.Tensor, signs: torch.Tensor | None, inverse: bool, dst: torch.Tensor) -> None:
-    _pq2_q8_ext().fwht_4096_bf16(src, signs, inverse, dst)
+def op_fwht_4096_bf16(
+    src: torch.Tensor, signs: torch.Tensor | None, inverse: bool, dst: torch.Tensor,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _pq2_q8_ext().fwht_4096_bf16(src, signs, inverse, dst, d_active_m)
 
 
 @torch.library.custom_op("bonsai9b::quantize_q8_128_pq2_bf16", mutates_args=("out_q8",))
-def op_quantize_q8_128_pq2_bf16(x: torch.Tensor, out_q8: torch.Tensor) -> None:
-    _pq2_q8_ext().quantize_q8_128_pq2_bf16(x, out_q8)
+def op_quantize_q8_128_pq2_bf16(
+    x: torch.Tensor, out_q8: torch.Tensor, d_active_m: torch.Tensor | None = None,
+) -> None:
+    _pq2_q8_ext().quantize_q8_128_pq2_bf16(x, out_q8, d_active_m)
 
 
 @torch.library.custom_op("bonsai9b::fused_fwht_4096_q8_128_bf16", mutates_args=("out_q8",))
-def op_fused_fwht_4096_q8_128_bf16(src: torch.Tensor, signs: torch.Tensor | None, out_q8: torch.Tensor) -> None:
-    _pq2_q8_ext().fused_fwht_4096_q8_128_bf16(src, signs, out_q8)
+def op_fused_fwht_4096_q8_128_bf16(
+    src: torch.Tensor, signs: torch.Tensor | None, out_q8: torch.Tensor,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _pq2_q8_ext().fused_fwht_4096_q8_128_bf16(src, signs, out_q8, d_active_m)
 
 
 @torch.library.custom_op("bonsai9b::fused_norm_fwht_4096_q8_128_bf16", mutates_args=("out_q8",))
 def op_fused_norm_fwht_4096_q8_128_bf16(
     hidden: torch.Tensor, rrms_in: torch.Tensor, norm_w: torch.Tensor,
     signs: torch.Tensor | None, out_q8: torch.Tensor,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _pq2_q8_ext().fused_norm_fwht_4096_q8_128_bf16(hidden, rrms_in, norm_w, signs, out_q8)
+    _pq2_q8_ext().fused_norm_fwht_4096_q8_128_bf16(hidden, rrms_in, norm_w, signs, out_q8, d_active_m)
 
 
 @torch.library.custom_op("bonsai9b::fused_gdn_norm_gate_perm_fwht_4096_q8_128", mutates_args=("out_q8",))
 def op_fused_gdn_norm_gate_perm_fwht_4096_q8_128(
     gdn_out: torch.Tensor, z: torch.Tensor, ssm_norm_w: torch.Tensor, signs: torch.Tensor | None,
     out_q8: torch.Tensor, eps: float, num_v_heads: int, num_k_heads: int, permute_grouped: bool,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
     _pq2_q8_ext().fused_gdn_norm_gate_perm_fwht_4096_q8_128(
-        gdn_out, z, ssm_norm_w, signs, out_q8, eps, num_v_heads, num_k_heads, permute_grouped,
+        gdn_out, z, ssm_norm_w, signs, out_q8, eps, num_v_heads, num_k_heads, permute_grouped, d_active_m,
     )
 
 
 @torch.library.custom_op("bonsai9b::fused_attn_sigmoid_gate_fwht_4096_q8_128", mutates_args=("out_q8",))
 def op_fused_attn_sigmoid_gate_fwht_4096_q8_128(
     attn_out: torch.Tensor, gate: torch.Tensor, signs: torch.Tensor | None, out_q8: torch.Tensor,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _pq2_q8_ext().fused_attn_sigmoid_gate_fwht_4096_q8_128(attn_out, gate, signs, out_q8)
+    _pq2_q8_ext().fused_attn_sigmoid_gate_fwht_4096_q8_128(attn_out, gate, signs, out_q8, d_active_m)
 
 
 @torch.library.custom_op("bonsai9b::pq2_mmvq_bf16", mutates_args=("out",))
-def op_pq2_mmvq_bf16(qs: torch.Tensor, scales: torch.Tensor, q8: torch.Tensor, out: torch.Tensor, K: int) -> None:
-    _pq2_q8_ext().pq2_mmvq_bf16(qs, scales, q8, out, K)
+def op_pq2_mmvq_bf16(
+    qs: torch.Tensor, scales: torch.Tensor, q8: torch.Tensor, out: torch.Tensor, K: int,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _pq2_q8_ext().pq2_mmvq_bf16(qs, scales, q8, out, K, d_active_m)
 
 
 @torch.library.custom_op("bonsai9b::pq2_mmvq_swiglu_packed_bf16", mutates_args=("out",))
 def op_pq2_mmvq_swiglu_packed_bf16(
     up_gate_qs: torch.Tensor, up_gate_scales: torch.Tensor, q8: torch.Tensor, out: torch.Tensor, K: int,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _pq2_q8_ext().pq2_mmvq_swiglu_packed_bf16(up_gate_qs, up_gate_scales, q8, out, K)
+    _pq2_q8_ext().pq2_mmvq_swiglu_packed_bf16(up_gate_qs, up_gate_scales, q8, out, K, d_active_m)
 
 
 @torch.library.custom_op("bonsai9b::pq2_dequant_bf16", mutates_args=("out",))
@@ -191,6 +206,19 @@ def op_q4_0_mmvq_swiglu_packed_bf16(
 @torch.library.custom_op("bonsai9b::q4_0_dequant_bf16", mutates_args=("out",))
 def op_q4_0_dequant_bf16(qs: torch.Tensor, scales: torch.Tensor, out: torch.Tensor) -> None:
     _pq2_q8_ext().q4_0_dequant_bf16(qs, scales, out)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_hmma_bf16", mutates_args=("out",))
+def op_q4_0_hmma_bf16(
+    qs: torch.Tensor,
+    scales: torch.Tensor,
+    x: torch.Tensor,
+    out: torch.Tensor,
+    bias: torch.Tensor | None,
+    K: int,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _pq2_q8_ext().q4_0_hmma_bf16(qs, scales, x, out, bias, K, d_active_m)
 
 
 @torch.library.custom_op("bonsai9b::q4_0_embedding_bf16", mutates_args=("out",))
@@ -335,6 +363,7 @@ class PQ2Linear:
         pre_rotated_q8: torch.Tensor | None = None,
         pre_rotated_bf16: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        d_active_m: torch.Tensor | None = None,
     ) -> torch.Tensor:
         M = x.shape[0]
         K = self.in_features
@@ -352,10 +381,10 @@ class PQ2Linear:
                     src = src.view(M, rep, nk, hd).transpose(1, 2).contiguous().view(M, K)
                 q8 = torch.empty((q8_128_pq2_bytes(M, K),), dtype=torch.uint8, device=x.device)
                 if self.signs is not None:
-                    op_fused_fwht_4096_q8_128_bf16(src.contiguous(), self.signs, q8)
+                    op_fused_fwht_4096_q8_128_bf16(src.contiguous(), self.signs, q8, d_active_m)
                 else:
-                    op_quantize_q8_128_pq2_bf16(src.contiguous(), q8)
-            op_pq2_mmvq_bf16(self.qs, self.scales, q8, out, K)
+                    op_quantize_q8_128_pq2_bf16(src.contiguous(), q8, d_active_m)
+            op_pq2_mmvq_bf16(self.qs, self.scales, q8, out, K, d_active_m)
             return out
 
         if pre_rotated_bf16 is not None:
@@ -414,6 +443,7 @@ class PQ2SwiGLU:
         *,
         pre_rotated_q8: torch.Tensor | None = None,
         pre_rotated_bf16: torch.Tensor | None = None,
+        d_active_m: torch.Tensor | None = None,
     ) -> torch.Tensor:
         M = x.shape[0]
         K = self.in_features
@@ -425,10 +455,10 @@ class PQ2SwiGLU:
             if q8 is None:
                 q8 = torch.empty((q8_128_pq2_bytes(M, K),), dtype=torch.uint8, device=x.device)
                 if self.signs is not None:
-                    op_fused_fwht_4096_q8_128_bf16(x.contiguous(), self.signs, q8)
+                    op_fused_fwht_4096_q8_128_bf16(x.contiguous(), self.signs, q8, d_active_m)
                 else:
-                    op_quantize_q8_128_pq2_bf16(x.contiguous(), q8)
-            op_pq2_mmvq_swiglu_packed_bf16(self.up_gate_qs, self.up_gate_scales, q8, out, K)
+                    op_quantize_q8_128_pq2_bf16(x.contiguous(), q8, d_active_m)
+            op_pq2_mmvq_swiglu_packed_bf16(self.up_gate_qs, self.up_gate_scales, q8, out, K, d_active_m)
             return out
 
         src = pre_rotated_bf16
@@ -588,7 +618,13 @@ class Q4Linear:
         self.workspace = workspace
         self.bias = bias
 
-    def __call__(self, x: torch.Tensor, *, pre_q8: torch.Tensor | None = None) -> torch.Tensor:
+    def __call__(
+        self,
+        x: torch.Tensor,
+        *,
+        pre_q8: torch.Tensor | None = None,
+        d_active_m: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         M = x.shape[0]
         K = self.in_features
         N = self.out_features
@@ -601,6 +637,11 @@ class Q4Linear:
             op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)
             if self.bias is not None:
                 out = out + self.bias
+            return out
+
+        if pre_q8 is None and M >= 256:
+            out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+            op_q4_0_hmma_bf16(self.qs, self.scales, x.contiguous(), out, self.bias, K, d_active_m)
             return out
 
         max_elems = self.workspace.max_dequant_elems
