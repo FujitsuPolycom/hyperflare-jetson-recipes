@@ -2478,6 +2478,7 @@ __global__ void q4_0_folded_head_add_softcap_fp32_kernel(
     float * out_b = out + (int64_t)b * V;
 
     float my_max = -INFINITY;
+    float my_min = INFINITY;
     int row0 = blockIdx.x * 16;
     int first_row = row0 + sub;
     uint4 w_cur = make_uint4(0, 0, 0, 0);
@@ -2522,7 +2523,10 @@ __global__ void q4_0_folded_head_add_softcap_fp32_kernel(
             const float sc_v = fast_softcap_q4_v8(tot, softcap, inv_softcap);
             out_b[row] = sc_v;
             if constexpr (EMIT_MAX) {
-                if (!isnan(sc_v)) my_max = fmaxf(my_max, sc_v);
+                if (isfinite(sc_v)) {
+                    my_max = fmaxf(my_max, sc_v);
+                    my_min = fminf(my_min, sc_v);
+                }
             }
         }
         w_cur = w_nxt;
@@ -2531,19 +2535,52 @@ __global__ void q4_0_folded_head_add_softcap_fp32_kernel(
 
     if constexpr (EMIT_MAX) {
         float wmax = warp_reduce_max(my_max);
-        if (lane == 0 && wmax > -INFINITY) {
+        float wmin = -warp_reduce_max(-my_min);
+        if (lane == 0 && isfinite(wmax)) {
             atomicMax(d_max_ord + (int64_t)b * 2050, orderable_f32_q4v8(wmax));
+            atomicMax(d_max_ord + (int64_t)b * 2050 + 2, ~orderable_f32_q4v8(wmin));
         }
     }
 }
 
 // L2-hot exact top-64 over out_fp32[B, V] (0.80 MB stays 100% L2-resident right after folded_head!).
-// scratch_i32 layout per batch row [2050]: [0]=d_max_ord, [1]=cand_cnt, [2..2049]=g_hist[2048].
+// scratch_i32 layout per batch row [2050]:
+//   [0]=d_max_ord, [1]=packed_cnt ((strict_cnt << 24) | cut_cnt), [2]=d_min_ord (~orderable(min)),
+//   [3..2049]=g_hist[2047].
+constexpr int TOP64_NBINS_Q4V8 = 2047;
+
+__device__ __forceinline__ float decode_orderable_f32_q4v8(uint32_t ord) {
+    const uint32_t mask = (ord & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return __uint_as_float(ord ^ mask);
+}
+
+__device__ __forceinline__ float l2_top64_scale2_q4v8(float max_v, float min_v, float softcap) {
+    if (softcap > 0.0f) {
+        // Softcapped finite values lie in [-softcap, +softcap], span <= 2 * softcap.
+        // For default softcap=30.0, 2046/(2*30) = 34.1 >= 32.0 -> keeps exact 32.0f (scale2 = 64.0f).
+        const float inv_bw = fminf(32.0f, __fdiv_rn((float)(TOP64_NBINS_Q4V8 - 1), 2.0f * softcap));
+        return 2.0f * inv_bw;
+    }
+    // Dynamic bin width for softcap == 0 using overflow-safe half_span.
+    const float half_span = __fmaf_rn(-0.5f, min_v, 0.5f * max_v);
+    constexpr float MAX_FIXED_HALF = 0.5f * ((float)(TOP64_NBINS_Q4V8 - 1) / 32.0f);
+    if (half_span > MAX_FIXED_HALF) {
+        return __fdiv_rn((float)(TOP64_NBINS_Q4V8 - 1), half_span);
+    }
+    return 64.0f;
+}
+
+__device__ __forceinline__ int l2_top64_bin_q4v8(float v, float half_max, float scale2) {
+    const float diff_half = __fmaf_rn(-0.5f, v, half_max);
+    return max(0, min(TOP64_NBINS_Q4V8 - 1, __float2int_rd(diff_half * scale2)));
+}
+
 __launch_bounds__(256, 4)
 __global__ void l2_top64_hist_q4v8_kernel(
     const float * __restrict__ logits,
     int32_t * __restrict__ scratch_i32,
-    const int V
+    const int V,
+    const float softcap
 ) {
     __shared__ int sm_hist[2048];
     const int b = blockIdx.y;
@@ -2554,8 +2591,16 @@ __global__ void l2_top64_hist_q4v8_kernel(
 
     int32_t * sb = scratch_i32 + (int64_t)b * 2050;
     const uint32_t mu = static_cast<uint32_t>(sb[0]);
-    const uint32_t mask = (mu & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
-    const float max_v = (mu == 0u) ? 0.0f : __uint_as_float(mu ^ mask);
+    const float max_v = (mu == 0u) ? 0.0f : decode_orderable_f32_q4v8(mu);
+    const uint32_t mn_raw = static_cast<uint32_t>(sb[2]);
+    const float min_v = (mn_raw == 0u) ? max_v : decode_orderable_f32_q4v8(~mn_raw);
+    const float half_max = 0.5f * max_v;
+    const float scale2 = l2_top64_scale2_q4v8(max_v, min_v, softcap);
+
+    auto add_val = [&](const float v) {
+        if (!isfinite(v)) return;
+        atomicAdd(&sm_hist[l2_top64_bin_q4v8(v, half_max, scale2)], 1);
+    };
 
     const float * x = logits + (int64_t)b * V;
     const int v4 = V >> 2;
@@ -2564,33 +2609,25 @@ __global__ void l2_top64_hist_q4v8_kernel(
     if ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
         for (int idx4 = blockIdx.x * 256 + th; idx4 < v4; idx4 += stride) {
             const float4 q = x4[idx4];
-            int b0 = max(0, min(2047, __float2int_rd((max_v - q.x) * 32.0f)));
-            int b1 = max(0, min(2047, __float2int_rd((max_v - q.y) * 32.0f)));
-            int b2 = max(0, min(2047, __float2int_rd((max_v - q.z) * 32.0f)));
-            int b3 = max(0, min(2047, __float2int_rd((max_v - q.w) * 32.0f)));
-            atomicAdd(&sm_hist[b0], 1);
-            atomicAdd(&sm_hist[b1], 1);
-            atomicAdd(&sm_hist[b2], 1);
-            atomicAdd(&sm_hist[b3], 1);
+            add_val(q.x);
+            add_val(q.y);
+            add_val(q.z);
+            add_val(q.w);
         }
         if (blockIdx.x == 0) {
             const int rem = (v4 << 2) + th;
-            if (rem < V) {
-                int br = max(0, min(2047, __float2int_rd((max_v - x[rem]) * 32.0f)));
-                atomicAdd(&sm_hist[br], 1);
-            }
+            if (rem < V) add_val(x[rem]);
         }
     } else {
         for (int idx = blockIdx.x * 256 + th; idx < V; idx += stride) {
-            int bin = max(0, min(2047, __float2int_rd((max_v - x[idx]) * 32.0f)));
-            atomicAdd(&sm_hist[bin], 1);
+            add_val(x[idx]);
         }
     }
     __syncthreads();
 
-    int32_t * gh = sb + 2;
+    int32_t * gh = sb + 3;
 #pragma unroll
-    for (int i = th; i < 2048; i += 256) {
+    for (int i = th; i < TOP64_NBINS_Q4V8; i += 256) {
         const int c = sm_hist[i];
         if (c > 0) atomicAdd(&gh[i], c);
     }
@@ -2603,19 +2640,24 @@ __global__ void l2_top64_collect_q4v8_kernel(
     uint64_t * __restrict__ cand_keys,
     float * __restrict__ cand_vals,
     const int V,
-    const int MAX_CAND
+    const int MAX_CAND,
+    const float softcap
 ) {
     __shared__ int sm_bcut;
+    __shared__ int sm_nstrict;
     const int b = blockIdx.y;
     const int th = threadIdx.x;
     int32_t * sb = scratch_i32 + (int64_t)b * 2050;
-    const int32_t * gh = sb + 2;
+    const int32_t * gh = sb + 3;
 
     if (th < 32) {
         int running = 0;
-        int found = 2047;
+        int found = TOP64_NBINS_Q4V8 - 1;
+        int strict_before = 0;
+        bool hit_any = false;
         for (int blk = 0; blk < 2048; blk += 32) {
-            int c = gh[blk + th];
+            const int bin_idx = blk + th;
+            const int c = (bin_idx < TOP64_NBINS_Q4V8) ? gh[bin_idx] : 0;
             int ps = c;
 #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
@@ -2624,33 +2666,59 @@ __global__ void l2_top64_collect_q4v8_kernel(
             }
             const unsigned hit = __ballot_sync(0xFFFFFFFFu, running + ps >= 64);
             if (hit) {
-                found = blk + (__ffs(hit) - 1);
+                const int lane_hit = __ffs(hit) - 1;
+                found = blk + lane_hit;
+                const int excl = running + ps - c;
+                strict_before = __shfl_sync(0xFFFFFFFFu, excl, lane_hit);
+                hit_any = true;
                 break;
             }
             running += __shfl_sync(0xFFFFFFFFu, ps, 31);
         }
-        if (th == 0) sm_bcut = found;
+        if (th == 0) {
+            sm_bcut = found;
+            sm_nstrict = hit_any ? strict_before : (running - gh[TOP64_NBINS_Q4V8 - 1]);
+        }
     }
     __syncthreads();
 
     const int b_cut = sm_bcut;
+    const int n_strict = sm_nstrict;
     const uint32_t mu = static_cast<uint32_t>(sb[0]);
-    const uint32_t mask = (mu & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
-    const float max_v = (mu == 0u) ? 0.0f : __uint_as_float(mu ^ mask);
-    const float v_floor = (b_cut >= 2047) ? -INFINITY : (max_v - (float)(b_cut + 1) * 0.03125f - 1e-4f);
+    const float max_v = (mu == 0u) ? 0.0f : decode_orderable_f32_q4v8(mu);
+    const uint32_t mn_raw = static_cast<uint32_t>(sb[2]);
+    const float min_v = (mn_raw == 0u) ? max_v : decode_orderable_f32_q4v8(~mn_raw);
+    const float half_max = 0.5f * max_v;
+    const float scale2 = l2_top64_scale2_q4v8(max_v, min_v, softcap);
 
     const float * x = logits + (int64_t)b * V;
     uint64_t * ck = cand_keys + (int64_t)b * MAX_CAND;
     float    * cv = cand_vals + (int64_t)b * MAX_CAND;
-    int32_t  * cnt_ptr = sb + 1;
+    uint32_t * cnt_ptr = reinterpret_cast<uint32_t *>(sb + 1);
+    const int cand_cap = min(MAX_CAND, 2048);
+    const uint32_t cut_limit = (uint32_t)max(0, cand_cap - n_strict);
     const int stride = gridDim.x * 256;
 
+    // Reserve [0, n_strict) exclusively for strict peaks (bin < b_cut, < 64 by definition)
+    // so >MAX_CAND ties at bin == b_cut can never crowd them out.
     auto emit = [&](const float v, const int idx) {
-        if (v >= v_floor) {
-            const int pos = atomicAdd(cnt_ptr, 1);
-            if (pos < MAX_CAND) {
+        if (!isfinite(v)) return;
+        const int bin = l2_top64_bin_q4v8(v, half_max, scale2);
+        if (bin < b_cut) {
+            const uint32_t old = atomicAdd(cnt_ptr, 0x01000000u);
+            const int pos = (int)(old >> 24);
+            if (pos < n_strict && pos < cand_cap) {
                 ck[pos] = pack_cand_key_q4v8(v, idx);
                 cv[pos] = v;
+            }
+        } else if (bin == b_cut) {
+            if ((*static_cast<const volatile uint32_t *>(cnt_ptr) & 0x00FFFFFFu) < cut_limit) {
+                const uint32_t old = atomicAdd(cnt_ptr, 1u);
+                const int pos = n_strict + (int)(old & 0x00FFFFFFu);
+                if (pos < cand_cap) {
+                    ck[pos] = pack_cand_key_q4v8(v, idx);
+                    cv[pos] = v;
+                }
             }
         }
     };
@@ -2690,7 +2758,10 @@ __global__ void l2_top64_finish_q4v8_kernel(
     const int th = threadIdx.x;
     const int warp = th >> 5;
     const int lane = th & 31;
-    const int M_total = min(scratch_i32[(int64_t)b * 2050 + 1], MAX_CAND);
+    const uint32_t packed_cnt = static_cast<uint32_t>(scratch_i32[(int64_t)b * 2050 + 1]);
+    const int n_strict_cnt = (int)(packed_cnt >> 24);
+    const int n_cut_cnt = (int)(packed_cnt & 0x00FFFFFFu);
+    const int M_total = min(n_strict_cnt + n_cut_cnt, min(MAX_CAND, 2048));
 
     // Degenerate guard (e.g., all-NaN logits): emit 64 valid unique IDs with -inf scores
     if (M_total < 64) {
@@ -5151,6 +5222,7 @@ void q4_0_folded_head_top64_fp32(
     TORCH_CHECK(latent.size(1) == 256 && latent.dtype() == torch::kBFloat16 && latent.is_contiguous());
     TORCH_CHECK(bias.dtype() == torch::kBFloat16 && base_logits.dtype() == torch::kBFloat16 && out_fp32.dtype() == torch::kFloat32);
     TORCH_CHECK(scratch_i32.size(0) == B && scratch_i32.size(1) == 2050 && scratch_i32.dtype() == torch::kInt32);
+    TORCH_CHECK(MAX_CAND >= 64);
     TORCH_CHECK(out_scores.size(0) == B && out_scores.size(1) == 64 && out_scores.dtype() == torch::kFloat32);
     TORCH_CHECK(out_ids.size(0) == B && out_ids.size(1) == 64 && out_ids.dtype() == torch::kInt64);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -5175,14 +5247,14 @@ void q4_0_folded_head_top64_fp32(
     l2_top64_hist_q4v8_kernel<<<grid2, 256, 0, stream>>>(
         out_fp32.data_ptr<float>(),
         scratch_i32.data_ptr<int32_t>(),
-        V
+        V, sc
     );
     l2_top64_collect_q4v8_kernel<<<grid2, 256, 0, stream>>>(
         out_fp32.data_ptr<float>(),
         scratch_i32.data_ptr<int32_t>(),
         reinterpret_cast<uint64_t *>(cand_keys.data_ptr()),
         cand_vals.data_ptr<float>(),
-        V, MAX_CAND
+        V, MAX_CAND, sc
     );
     l2_top64_finish_q4v8_kernel<<<(unsigned)B, 256, 0, stream>>>(
         reinterpret_cast<const uint64_t *>(cand_keys.data_ptr()),

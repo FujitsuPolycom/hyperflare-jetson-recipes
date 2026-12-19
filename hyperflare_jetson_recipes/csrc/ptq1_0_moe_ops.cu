@@ -4441,7 +4441,7 @@ __global__ void b4b10_slab_w2_bulk_kernel(
     const int32_t * __restrict__ d_active_m = nullptr
 ) {
     if constexpr (BM > 16) {
-        if (d_active_m != nullptr && d_active_m[0] <= (BM - 16)) return;
+        if (d_active_m != nullptr && d_active_m[0] <= (BM / 2)) return;
     }
     constexpr int THREADS = (BN / 16) * 32;
     constexpr int NT = BM / 8;
@@ -4820,7 +4820,7 @@ __global__ void b4b10_v35_db_w13_kernel(
     const int32_t * __restrict__ d_active_m = nullptr
 ) {
     if constexpr (BM > 16) {
-        if (d_active_m != nullptr && d_active_m[0] <= (BM - 16)) return;
+        if (d_active_m != nullptr && d_active_m[0] <= (BM / 2)) return;
     }
     constexpr int THREADS = (BN / 16) * 32;
     constexpr int NT = BM / 8;
@@ -5127,7 +5127,7 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
     const int32_t * __restrict__ d_active_m = nullptr
 ) {
     if constexpr (BM > 16) {
-        if (d_active_m != nullptr && d_active_m[0] <= (BM - 16)) return;
+        if (d_active_m != nullptr && d_active_m[0] <= (BM / 2)) return;
     }
     constexpr int THREADS = 128, NT = BM / 8;
     const int kb_out = blockIdx.x, tile_idx = blockIdx.y;
@@ -5261,7 +5261,7 @@ __global__ void b4b10_v6_w13_8w_fused_kernel(
     const int32_t * __restrict__ d_active_m = nullptr
 ) {
     if constexpr (BM > 16) {
-        if (d_active_m != nullptr && d_active_m[0] <= (BM - 16)) return;
+        if (d_active_m != nullptr && d_active_m[0] <= (BM / 2)) return;
     }
     constexpr int THREADS = 256, NT = BM / 8;
     const int kb_out = blockIdx.x, tile_idx = blockIdx.y;
@@ -5387,7 +5387,7 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
     const int bpr, const int num_y_rows, const int K_top, const int N,
     const int32_t * __restrict__ d_active_m = nullptr
 ) {
-    if (d_active_m != nullptr && d_active_m[0] <= (BM - 16)) return;
+    if (d_active_m != nullptr && d_active_m[0] <= (BM / 2)) return;
     constexpr int THREADS = 128, NT = BM / 8;
     const int row_blk = blockIdx.x, tile_idx = blockIdx.y;
     const int e = tile_expert[tile_idx];
