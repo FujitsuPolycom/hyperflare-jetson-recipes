@@ -18,7 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
-from ignition.components.flashinfer_sampling import filter_probabilities_out, probability_filter_workspace_size, verify_chain
+from ignition.components.flashinfer_sampling import probability_filter_workspace_size, verify_chain
+from .runtime_helpers import sm87_filter_probabilities_out as filter_probabilities_out
 
 from ignition.components.capacity import BATCH_CAPACITIES
 from ignition.components.completion import VECTOR_TOKENS_FIELD, validate_completion_buffers

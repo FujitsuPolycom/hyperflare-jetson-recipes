@@ -197,3 +197,139 @@ def test_moe_max_adaptive_tiles_3b_bounds_and_coverage():
     t16, t32, t64 = moe_max_adaptive_tiles_3b(512, K_top, E)
     assert (s16, s32) == (128, 240)
     assert (t16, t32, t64) == (128, 128, 124)
+
+
+def test_inkling2_parameters_disk_embed_and_draft_kv_modes(tmp_path):
+    from google.protobuf.json_format import ParseDict
+    from ignition.preparation import runtime_core_pb2 as wire
+    from hyperflare_jetson_recipes.components.disk_embed import (
+        DiskQ4EmbedCoreData,
+        ENCODING_NVFP4_E4M3_GLOBAL,
+        METHOD_IDENTITY,
+        q4_0_embed_row_bytes,
+    )
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.bootstrap import PreparationConfig
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.config import DraftConfig
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.pool import page_bytes
+
+    # Default parameters remain 100% backwards-compatible.
+    default = _resolve_cli([])
+    assert default.offload_embed_disk is False
+    assert default.draft_kv_mode == "paged"
+    assert default.draft_global_ring_len == 2048
+
+    # Valid flags resolve cleanly.
+    swa = _resolve_cli(["--offload-embed-disk", "--draft-kv-mode", "swa_ring", "--mtp-draft-tokens", "3"])
+    assert swa.offload_embed_disk is True
+    assert swa.draft_kv_mode == "swa_ring"
+    prep_cfg = PreparationConfig(parameters=swa)
+    assert 8 not in prep_cfg.speculative_widths
+    assert max(prep_cfg.speculative_widths) == 4
+
+    ring_all = _resolve_cli(["--draft-kv-mode", "ring_all", "--draft-global-ring-len", "4096"])
+    assert ring_all.draft_kv_mode == "ring_all"
+    assert ring_all.draft_global_ring_len == 4096
+
+    with pytest.raises(UsageError, match="--draft-kv-mode"):
+        _resolve_cli(["--draft-kv-mode", "invalid"])
+    with pytest.raises(UsageError, match="--draft-global-ring-len"):
+        _resolve_cli(["--draft-global-ring-len", "1000"])
+
+    # Verify exact page_bytes and adjust_rank_costs math for swa_ring (-18.2%) and ring_all (-27.3%).
+    base_costs = RECIPE.ranks[1]
+    ctx_paged = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=default, defaults=RECIPE.parameters)
+    c_paged = default.adjust_rank_costs(base_costs, ctx_paged)
+
+    ctx_swa = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=swa, defaults=RECIPE.parameters)
+    c_swa = swa.adjust_rank_costs(base_costs, ctx_swa)
+    assert c_paged.page_bytes == 2_252_800
+    assert c_swa.page_bytes == 1_843_200
+    assert c_swa.state_row_bytes == c_paged.state_row_bytes + 2 * 1024 * 1600 - 2 * 204_800
+
+    ring_all_def = _resolve_cli(["--draft-kv-mode", "ring_all"])
+    ctx_ra = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=ring_all_def, defaults=RECIPE.parameters)
+    c_ra = ring_all_def.adjust_rank_costs(base_costs, ctx_ra)
+    assert c_ra.page_bytes == 1_638_400
+    assert c_ra.state_row_bytes == c_paged.state_row_bytes + (2 * 1024 + 2048) * 1600 - 3 * 204_800
+
+    # Verify page_bytes helper matches adjust_rank_costs across all modes.
+    cfg = Inkling2MiniConfig(
+        name="Inkling-2-Mini",
+        architecture="inkling2_loop_ptq1_fwht128",
+        hidden=2304,
+        intermediate=1152,
+        layers=24,
+        num_heads=24,
+        num_kv_heads=8,
+        head_dim=128,
+        d_rel=16,
+        rel_extent=1024,
+        sliding_window=1024,
+        local_layers=frozenset(i for i in range(24) if i % 6 != 5),
+        num_experts=128,
+        experts_per_token=8,
+        route_scale=8.0,
+        mlp_gate_softcap=4.0,
+        mlp_up_softcap=25.0,
+        final_logit_softcapping=30.0,
+        qk_l2_clip_threshold=22.627416997969522,
+        rel_l2_clip_threshold=8.0,
+        log_scaling_alpha=0.1,
+        log_scaling_n_floor=8192.0,
+        residual_block=6,
+        sconv_kernel_size=4,
+        rms_norm_eps=1e-6,
+        vocab_size=200192,
+        valid_vocabulary=200058,
+        eos_token_id=200006,
+        context_length=262144,
+        loop=LoopConfig(core_start=6, core_end=18, num_passes=3, gate_rank=64),
+        expert_rotation="fwht_128",
+        draft=DraftConfig(
+            hidden=2304, intermediate=4608, num_layers=3, num_heads=16, num_kv_heads=8,
+            head_dim=128, local_layers=frozenset({0, 2}), sliding_window=1024, block_size=8,
+            markov_rank=256, target_layers=(6, 24, 42, 48), rope_theta=1000000.0,
+            rms_norm_eps=1e-6, max_position_embeddings=1048576,
+        ),
+    )
+    assert page_bytes(cfg, dspark=True, draft_kv_mode="paged") == 2_252_800
+    assert page_bytes(cfg, dspark=True, draft_kv_mode="swa_ring") == 1_843_200
+    assert page_bytes(cfg, dspark=True, draft_kv_mode="ring_all") == 1_638_400
+
+    # Verify DiskQ4EmbedCoreData geometry & protobuf schema compatibility with unmodified Core.
+    qs_row, sc_row = q4_0_embed_row_bytes(2304)
+    assert (qs_row, sc_row) == (1152, 144)
+    core_data = DiskQ4EmbedCoreData(
+        temp_dir=tmp_path,
+        qs_path=tmp_path / "qs.bin",
+        scales_path=tmp_path / "sc.bin",
+        vocab_size=200058,
+        hidden_size=2304,
+        qs_nbytes=200058 * 1152,
+        scales_nbytes=200058 * 144,
+    )
+    meta = core_data.export_metadata(("embed_stage0", "embed_stage1"))
+    assert meta["compressed_vocabulary"] == 200058
+    assert meta["token_map"] == []
+    assert len(meta["tables"]) == 2
+    for idx, tbl in enumerate(meta["tables"]):
+        assert tbl["layer"] == idx
+        assert tbl["encoding"] == ENCODING_NVFP4_E4M3_GLOBAL == wire.EngramTable.NVFP4_E4M3_GLOBAL
+        assert tbl["hash"]["method"] == METHOD_IDENTITY == wire.EngramHash.IDENTITY
+        assert tbl["scale_block"] == 16
+        assert tbl["global_scale"] == 1.0
+        assert tbl["embedding_width"] == 2304
+    cat = core_data.resident_catalog(("embed_stage0", "embed_stage1"))
+    assert cat["vocabulary"] == 200058
+    assert len(cat["tables"]) == 2
+    assert cat["tables"][0]["heads"] == 1
+    assert [p["row_bytes"] for p in cat["tables"][0]["planes"]] == [1152, 144]
+    # Validate protobuf wire message (excluding export-only path list fields replaced by heliopause).
+    wire_dict = {
+        **meta,
+        "tables": [{k: v for k, v in t.items() if k not in ("weights", "scales")} for t in meta["tables"]],
+    }
+    parsed_engram = ParseDict(wire_dict, wire.Engram())
+    assert len(parsed_engram.tables) == 2
+    assert parsed_engram.tables[0].encoding == wire.EngramTable.NVFP4_E4M3_GLOBAL
+    assert parsed_engram.tables[0].hash.method == wire.EngramHash.IDENTITY

@@ -17,6 +17,7 @@ from hyperflare_jetson_recipes.components.fa2_sm87 import (
     FA2SM87PagedAttention,
     FA2SM87Workspace,
     op_fused_dflash_context_kv_write_packed_k4v8,
+    op_fused_dflash_context_kv_write_ring_k4v8,
 )
 from hyperflare_jetson_recipes.components.inkling2_sm87 import (
     add2_bf16,
@@ -100,25 +101,29 @@ class PreparedDSparkContext:
             Q4Linear(lw.context_kv.qs, lw.context_kv.scales, lw.context_kv.out_features, lw.context_kv.in_features, workspace=ptq1_ws, use_hmma_prefill=True)
             for lw in self.ds_weights.layers
         )
+        dl = self.pool.draft_kv
+        self.draft_kv_layout = dl
+        kn = self.ds_weights.context_k_norms
+        self.paged_k_norms = (
+            persistent_copy(kn[list(dl.paged_layers)].contiguous()) if dl.paged_layers else None
+        )
+        self.ring_local_k_norms = (
+            persistent_copy(kn[list(dl.ring_local_layers)].contiguous()) if dl.ring_local_layers else None
+        )
+        self.ring_global_k_norms = (
+            persistent_copy(kn[list(dl.ring_global_layers)].contiguous()) if dl.ring_global_layers else None
+        )
 
     def __call__(self, auxiliary: torch.Tensor, counts: torch.Tensor, metadata: Metadata) -> None:
         ds = self.ds_weights
         dc = self.dc
+        dl = self.draft_kv_layout
         eps = dc.rms_norm_eps
 
         positions = metadata.positions
         offset = positions - metadata.starts[metadata.requests]
         count = counts[metadata.requests]
         valid = (positions >= 0) & (offset >= 0) & (offset < count)
-
-        cols = (positions.clamp_min(0) // PAGE_TOKENS).clamp(max=metadata.token_page_table.shape[1] - 1)
-        tok_rows = torch.arange(positions.numel(), device=self.device)
-        tok_pages = metadata.token_page_table[tok_rows, cols]
-        slots = torch.where(
-            valid & (tok_pages >= 0),
-            tok_pages.long() * PAGE_TOKENS + (positions & (PAGE_TOKENS - 1)),
-            -1,
-        )
 
         ang = positions.clamp_min(0).float()[:, None] * self.inv_freq[None, :]
         cos_buf = ang.cos().contiguous()
@@ -133,20 +138,72 @@ class PreparedDSparkContext:
         for i, (lw, proj) in enumerate(zip(ds.layers, self.ctx_kv_ops, strict=True)):
             ctx_i = mix_features(auxiliary, ds.alpha[i], lw.dflare_norm, eps)
             kv_layers.append(proj(ctx_i, d_active_m=d_active_m))
-        kv_all = torch.cat(kv_layers, dim=-1).contiguous()
-        op_fused_dflash_context_kv_write_packed_k4v8(
-            kv_all,
-            ds.context_k_norms,
-            cos_buf,
-            sin_buf,
-            slots,
-            self.pool.pages["draft_kv"],
-            dc.num_layers,
-            dc.num_kv_heads,
-            PAGE_TOKENS,
-            float(eps),
-            False,
-        )
+
+        if dl.paged_layers:
+            cols = (positions.clamp_min(0) // PAGE_TOKENS).clamp(max=metadata.token_page_table.shape[1] - 1)
+            tok_rows = torch.arange(positions.numel(), device=self.device)
+            tok_pages = metadata.token_page_table[tok_rows, cols]
+            slots = torch.where(
+                valid & (tok_pages >= 0),
+                tok_pages.long() * PAGE_TOKENS + (positions & (PAGE_TOKENS - 1)),
+                -1,
+            )
+            kv_paged = torch.cat([kv_layers[i] for i in dl.paged_layers], dim=-1).contiguous()
+            assert self.paged_k_norms is not None
+            op_fused_dflash_context_kv_write_packed_k4v8(
+                kv_paged,
+                self.paged_k_norms,
+                cos_buf,
+                sin_buf,
+                slots,
+                self.pool.pages["draft_kv"],
+                len(dl.paged_layers),
+                dc.num_kv_heads,
+                PAGE_TOKENS,
+                float(eps),
+                False,
+            )
+
+        if dl.ring_local_layers or dl.ring_global_layers:
+            tok_sr = metadata.state_rows[metadata.requests]
+            ring_sr = torch.where(valid, tok_sr.to(torch.int64), -1).contiguous()
+            ring_pos = torch.where(valid, positions.to(torch.int64), -1).contiguous()
+            if dl.ring_local_layers:
+                kv_local = torch.cat([kv_layers[i] for i in dl.ring_local_layers], dim=-1).contiguous()
+                assert self.ring_local_k_norms is not None
+                op_fused_dflash_context_kv_write_ring_k4v8(
+                    kv_local,
+                    self.ring_local_k_norms,
+                    cos_buf,
+                    sin_buf,
+                    ring_sr,
+                    ring_pos,
+                    self.pool.draft_local_kv,
+                    len(dl.ring_local_layers),
+                    dl.ring_local_pages,
+                    dc.num_kv_heads,
+                    PAGE_TOKENS,
+                    float(eps),
+                    False,
+                )
+            if dl.ring_global_layers:
+                kv_global = torch.cat([kv_layers[i] for i in dl.ring_global_layers], dim=-1).contiguous()
+                assert self.ring_global_k_norms is not None
+                op_fused_dflash_context_kv_write_ring_k4v8(
+                    kv_global,
+                    self.ring_global_k_norms,
+                    cos_buf,
+                    sin_buf,
+                    ring_sr,
+                    ring_pos,
+                    self.pool.draft_global_kv,
+                    len(dl.ring_global_layers),
+                    dl.ring_global_pages,
+                    dc.num_kv_heads,
+                    PAGE_TOKENS,
+                    float(eps),
+                    False,
+                )
 
         indices = (metadata.query_start_loc[:-1].long() + counts.long() - 1).clamp(0, auxiliary.shape[0] - 1)
         rnn_ctx = mix_features(auxiliary[indices], ds.alpha[-1], ds.recurrent.context_norm, eps)
@@ -189,6 +246,13 @@ class PreparedDSparkDraft:
         )
         self.inv_freq = persistent_copy(inv_freq)
 
+        dl = pool.draft_kv
+        self.draft_kv_layout = dl
+        self._paged_layer_pos = {layer_i: idx for idx, layer_i in enumerate(dl.paged_layers)}
+        self._ring_local_pos = {layer_i: idx for idx, layer_i in enumerate(dl.ring_local_layers)}
+        self._ring_global_pos = {layer_i: idx for idx, layer_i in enumerate(dl.ring_global_layers)}
+
+        swa_max_pages = (dl.ring_local_pages + 1) if dl.ring_local_layers else max_pages
         self.attn_swa = FA2SM87PagedAttention(
             num_qo_heads=dc.num_heads,
             num_kv_heads=dc.num_kv_heads,
@@ -197,7 +261,7 @@ class PreparedDSparkDraft:
             page_size=PAGE_TOKENS,
             max_tokens=self.tokens,
             batch_size=batch,
-            max_pages=max_pages,
+            max_pages=swa_max_pages,
             kv_mode="k4v8_int4",
             workspace=fi_ws,
             causal=False,
@@ -205,6 +269,7 @@ class PreparedDSparkDraft:
             sm_scale=1.0 / math.sqrt(dc.head_dim),
             disable_split_kv=True,
         )
+        full_in_ring = bool(dl.ring_global_layers)
         self.attn_full = FA2SM87PagedAttention(
             num_qo_heads=dc.num_heads,
             num_kv_heads=dc.num_kv_heads,
@@ -213,12 +278,13 @@ class PreparedDSparkDraft:
             page_size=PAGE_TOKENS,
             max_tokens=self.tokens,
             batch_size=batch,
-            max_pages=max_pages,
+            max_pages=(dl.ring_global_pages + 1) if full_in_ring else max_pages,
             kv_mode="k4v8_int4",
             workspace=fi_ws,
             causal=False,
-            window_left=-1,
+            window_left=max(0, dl.ring_global_len - 1 - dc.block_size) if full_in_ring else -1,
             sm_scale=1.0 / math.sqrt(dc.head_dim),
+            disable_split_kv=True if full_in_ring else None,
         )
 
         self.layer_ops = tuple(
@@ -251,10 +317,16 @@ class PreparedDSparkDraft:
             use_hmma_prefill=True,
         )
 
-    def __call__(self, metadata: Metadata) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def __call__(
+        self,
+        metadata: Metadata,
+        *,
+        precomputed_pending_embed: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run 3-layer DSpark block forward and return (base_logits, pos_hidden, rnn_ctx)."""
         cfg = self.config
         dc = self.dc
+        dl = self.draft_kv_layout
         w = self.weights
         ds = self.ds_weights
         B = self.batch
@@ -266,12 +338,17 @@ class PreparedDSparkDraft:
         HD = dc.head_dim
         eps = dc.rms_norm_eps
 
-        emb = q4_0_embedding(
-            w.embed.qs, w.embed.scales, metadata.token_ids.to(torch.int32),
-            vocab_size=w.embed.out_features, hidden_size=H,
-        )
-        emb = rmsnorm_bf16(emb, w.embed_norm, eps)
         pos_in_blk = torch.arange(T, device=self.device) & (blk - 1)
+        if precomputed_pending_embed is not None:
+            emb_p = rmsnorm_bf16(precomputed_pending_embed.contiguous(), w.embed_norm, eps)
+            emb = emb_p[:, None, :].expand(B, blk, H).reshape(T, H)
+        else:
+            assert w.embed is not None
+            emb = q4_0_embedding(
+                w.embed.qs, w.embed.scales, metadata.token_ids.to(torch.int32),
+                vocab_size=w.embed.out_features, hidden_size=H,
+            )
+            emb = rmsnorm_bf16(emb, w.embed_norm, eps)
         hidden = torch.where((pos_in_blk == 0)[:, None], emb, ds.mask_embedding)
 
         ang = metadata.positions.clamp_min(0).float()[:, None] * self.inv_freq[None, :]
@@ -280,17 +357,32 @@ class PreparedDSparkDraft:
 
         active_b = metadata.lengths > 0
         ctx_seqlens = torch.where(active_b, metadata.starts.clamp_min(0).int(), 0)
-        draft_kv_u8 = self.pool.pages["draft_kv"]
+        draft_kv_u8 = self.pool.pages.get("draft_kv")
+        ring_local_u8 = self.pool.draft_local_kv if dl.ring_local_layers else None
+        ring_global_u8 = self.pool.draft_global_kv if dl.ring_global_layers else None
 
         planned_kind: str | None = None
         residual: torch.Tensor | None = None
 
         for ops in self.layer_ops:
             lw = ops["w"]
+            in_ring_local = lw.index in self._ring_local_pos
+            in_ring_global = lw.index in self._ring_global_pos
             need_kind = "swa" if ops["is_swa"] else "full"
             attn_op = self.attn_swa if ops["is_swa"] else self.attn_full
             if planned_kind != need_kind:
-                attn_op.plan_device(metadata.page_table, ctx_seqlens, metadata.query_start_loc)
+                if in_ring_local:
+                    attn_op.plan_ring_device(
+                        metadata.state_rows, ctx_seqlens, metadata.query_start_loc,
+                        ring_pages=dl.ring_local_pages,
+                    )
+                elif in_ring_global:
+                    attn_op.plan_ring_device(
+                        metadata.state_rows, ctx_seqlens, metadata.query_start_loc,
+                        ring_pages=dl.ring_global_pages,
+                    )
+                else:
+                    attn_op.plan_device(metadata.page_table, ctx_seqlens, metadata.query_start_loc)
                 planned_kind = need_kind
 
             if residual is None:
@@ -309,11 +401,27 @@ class PreparedDSparkDraft:
 
             o_ctx = torch.zeros((T, Hq, HD), dtype=torch.bfloat16, device=self.device)
             lse_ctx = torch.full((T, Hq), -float("inf"), dtype=torch.float32, device=self.device)
-            attn_op.run_packed_lse(
-                q, draft_kv_u8, lw.index, dc.num_layers,
-                metadata.page_table, ctx_seqlens, metadata.query_start_loc,
-                o_ctx, lse_ctx, already_planned=True,
-            )
+            if in_ring_local:
+                assert ring_local_u8 is not None
+                attn_op.run_ring_packed_lse(
+                    q, ring_local_u8, self._ring_local_pos[lw.index], dl.ring_local_pages,
+                    metadata.state_rows, ctx_seqlens, metadata.query_start_loc,
+                    o_ctx, lse_ctx, already_planned=True,
+                )
+            elif in_ring_global:
+                assert ring_global_u8 is not None
+                attn_op.run_ring_packed_lse(
+                    q, ring_global_u8, self._ring_global_pos[lw.index], dl.ring_global_pages,
+                    metadata.state_rows, ctx_seqlens, metadata.query_start_loc,
+                    o_ctx, lse_ctx, already_planned=True,
+                )
+            else:
+                assert draft_kv_u8 is not None
+                attn_op.run_packed_lse(
+                    q, draft_kv_u8, self._paged_layer_pos[lw.index], len(dl.paged_layers),
+                    metadata.page_table, ctx_seqlens, metadata.query_start_loc,
+                    o_ctx, lse_ctx, already_planned=True,
+                )
             attn_merged = torch.empty((T, Hq, HD), dtype=torch.bfloat16, device=self.device)
             op_fused_dflash_block_attn_merge_bf16(q, k, v, o_ctx, lse_ctx, ctx_seqlens, attn_merged, blk)
 
@@ -379,6 +487,7 @@ class PreparedDSparkRound:
         draft_offset: torch.Tensor,
         device: torch.device,
         session,
+        disk_embed=None,
     ):
         if weights.dspark is None or weights.config.draft is None:
             raise ValueError("PreparedDSparkRound requires loaded DSpark weights")
@@ -388,6 +497,8 @@ class PreparedDSparkRound:
         self.pool = pool
         self.requests = requests
         self.inputs = inputs
+        self.sequence = sequence
+        self.disk_embed = disk_embed
         self.batch = batch
         self.width = width
         self.block_size = self.dc.block_size
@@ -582,6 +693,7 @@ class PreparedDSparkRound:
         valid_draft = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
         sampled = torch.zeros_like(before)
 
+        precomputed_target_embed: torch.Tensor | None = None
         if self.draft is not None:
             blk = self.block_size
             draft_inputs = torch.zeros((b, blk), dtype=torch.int64, device=device)
@@ -597,7 +709,13 @@ class PreparedDSparkRound:
                 sample_count=b * blk,
                 max_query_tokens=blk,
             )
-            base_logits, pos_hidden, rnn_ctx = self.draft(draft_meta)
+            emb_pending: torch.Tensor | None = None
+            if self.disk_embed is not None:
+                pending_ids = torch.where(active, pending, -1)
+                emb_pending = self.disk_embed.embed_speculative_pending(
+                    pending_ids, sequence=self.sequence, total_rows=b * w,
+                )
+            base_logits, pos_hidden, rnn_ctx = self.draft(draft_meta, precomputed_pending_embed=emb_pending)
             rec = self.weights.dspark.recurrent
             softcap = cfg.final_logit_softcapping
             rnn_state = torch.zeros((b, dc.markov_rank), dtype=torch.bfloat16, device=device)
@@ -699,6 +817,21 @@ class PreparedDSparkRound:
             base = torch.where(match, base_offset[None, :], 0).sum(1)
             self.draft_offset.copy_(torch.where(matched, base + 4 * (w - 1), self.draft_offset))
             self.draft_generation.copy_(torch.where(matched, req.generation, self.draft_generation))
+            if self.disk_embed is not None:
+                assert emb_pending is not None
+                draft_ids = torch.where(valid_draft, drafts, -1)
+                emb_drafts = self.disk_embed.embed_speculative_drafts(
+                    draft_ids, sequence=self.sequence, total_rows=b * w,
+                )
+                precomputed_target_embed = torch.cat((emb_pending[:, None, :], emb_drafts), dim=1).reshape(
+                    b * w, cfg.hidden,
+                )
+                del emb_pending, emb_drafts
+        elif self.disk_embed is not None:
+            pending_ids = torch.where(active, pending, -1)
+            precomputed_target_embed = self.disk_embed.embed_single_stage(
+                pending_ids, sequence=self.sequence, total_rows=b * w,
+            ).reshape(b * w, cfg.hidden)
 
         candidates = torch.cat((pending[:, None], drafts), dim=1)
         t_lengths = torch.where(active, limits, 0).to(torch.int32)
@@ -715,8 +848,9 @@ class PreparedDSparkRound:
         )
 
         sample_hidden, logits, auxiliary, sconv_records = self.target_decoder(
-            target_meta, return_verify_extras=True,
+            target_meta, return_verify_extras=True, precomputed_embed=precomputed_target_embed,
         )
+        del precomputed_target_embed
         self.target_decoder.last_auxiliary = None
         target_scratch = self._role_scratch("target", device)
         logits_bw = logits.view(b, w, V)
