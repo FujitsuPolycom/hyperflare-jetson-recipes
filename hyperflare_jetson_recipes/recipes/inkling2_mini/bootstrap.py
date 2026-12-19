@@ -197,6 +197,19 @@ class Inkling2MiniParameters(RecipeParameters):
         help="minimum admitted speculative token length per active lane before TailSkip pruning",
     )
 
+    tailskip_publish_confidence: bool = param(
+        False,
+        flag="--tailskip-publish-confidence",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="off",
+        help=(
+            "publish proposal_confidence with -1.0 economic-cut sentinels (requires a Flare runtime "
+            "with flare-local-inference#93; omit for unmodified stock flare run)"
+        ),
+    )
+
     def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Inkling2MiniParameters:
         explicit = explicit_flags_from_args(args)
         resolved = super().resolve(args, configuration, alias, context)
@@ -420,6 +433,7 @@ def _calibrate_tailskip_cutoff(
         from hyperflare_jetson_recipes.components.inkling2_sm87 import bf16_linear, op_dspark_recurrent_gate
         from hyperflare_jetson_recipes.components.pq2_q8_linear import (
             op_q4_0_folded_head_add_softcap_fp32,
+            op_q4_0_folded_head_top64_fp32,
             q4_0_embedding,
         )
         from ignition.components.sampling import RUNNING
@@ -619,6 +633,12 @@ def _calibrate_tailskip_cutoff(
                     fp32_out=True,
                 ).view(1, p_cal - 1, -1)
                 step_logits = torch.empty((1, 1, V), dtype=torch.float32, device=device)
+                if cand._use_top64_shortlist:
+                    top64_scratch = torch.empty((1, 2050), dtype=torch.int32, device=device)
+                    top64_cand_keys = torch.empty((1, 2048), dtype=torch.int64, device=device)
+                    top64_cand_vals = torch.empty((1, 2048), dtype=torch.float32, device=device)
+                    shortlist_scores = torch.zeros((1, 64), dtype=torch.float32, device=device)
+                    shortlist_ids = torch.zeros((1, 64), dtype=torch.int64, device=device)
                 for idx, proposal in enumerate(cand.proposals):
                     kf = cal_keep_flags[idx]
                     emb = q4_0_embedding(
@@ -630,24 +650,44 @@ def _calibrate_tailskip_cutoff(
                     lat = torch.empty_like(rnn_state)
                     op_dspark_recurrent_gate(dyn, fixed_all[:, idx].contiguous(), rnn_state, ns, lat)
                     rnn_state = ns
-                    if dc.markov_rank == 256:
-                        op_q4_0_folded_head_add_softcap_fp32(
+                    prop_scratch["probabilities"] = cal_probs[:, idx : idx + 1]
+                    if cand._use_top64_shortlist:
+                        op_q4_0_folded_head_top64_fp32(
                             rec.folded_head.qs, rec.folded_head.scales, lat, rec.folded_bias,
-                            base_logits[:, idx].contiguous(), step_logits.view(1, V), softcap,
+                            base_logits[:, idx].contiguous(), step_logits.view(1, V),
+                            top64_scratch, top64_cand_keys, top64_cand_vals,
+                            shortlist_scores, shortlist_ids, softcap, d_keep=kf,
+                        )
+                        proposal.run(
+                            prop_scratch,
+                            shortlist_scores=shortlist_scores,
+                            shortlist_ids=shortlist_ids,
+                            candidates=cal_drafts,
+                            seed=cal_seed,
+                            offset=cal_off + 4 * idx,
+                            sampled=cal_sampled,
                             d_keep=kf,
                         )
-                    prop_scratch["probabilities"] = cal_probs[:, idx : idx + 1]
-                    proposal.run(
-                        prop_scratch,
-                        step_logits,
-                        candidates=cal_drafts,
-                        seed=cal_seed,
-                        offset=cal_off + 4 * idx,
-                        sampled=cal_sampled,
-                        d_keep=kf,
-                    )
+                    else:
+                        if dc.markov_rank == 256:
+                            op_q4_0_folded_head_add_softcap_fp32(
+                                rec.folded_head.qs, rec.folded_head.scales, lat, rec.folded_bias,
+                                base_logits[:, idx].contiguous(), step_logits.view(1, V), softcap,
+                                d_keep=kf,
+                            )
+                        proposal.run(
+                            prop_scratch,
+                            step_logits,
+                            candidates=cal_drafts,
+                            seed=cal_seed,
+                            offset=cal_off + 4 * idx,
+                            sampled=cal_sampled,
+                            d_keep=kf,
+                        )
                     cal_drafts[:, idx].copy_(cal_sampled)
                     markov_token = cal_sampled.clone()
+                if cand._use_top64_shortlist:
+                    del top64_scratch, top64_cand_keys, top64_cand_vals, shortlist_scores, shortlist_ids
                 del step_logits, prop_scratch, base_logits, pos_hidden, rnn_ctx, rnn_state, fixed_all, rnn_ctx_rep
 
                 _, logits = verify_decoder(cal_meta, return_verify_extras=False)
@@ -1067,10 +1107,14 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             )
         if tailskip_cutoff is not None:
             if completion_tokens > 1:
-                proposal_confidence = torch.zeros(
-                    (2, slots, completion_tokens - 1), dtype=torch.float32, device=device
+                publish_conf = bool(config.parameters.tailskip_publish_confidence)
+                proposal_confidence = (
+                    torch.zeros((2, slots, completion_tokens - 1), dtype=torch.float32, device=device)
+                    if publish_conf
+                    else None
                 )
-                buffers["proposal_confidence"] = proposal_confidence
+                if proposal_confidence is not None:
+                    buffers["proposal_confidence"] = proposal_confidence
                 for name, op in forwards.items():
                     if isinstance(op, PreparedDSparkRound) and op.width > 1:
                         op.set_tailskip(
@@ -1078,7 +1122,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                             config.tailskip_min_l,
                             proposal_confidence=proposal_confidence,
                         )
-                        signatures[name] = replace(signatures[name], confidence_width=op.width - 1)
+                        if publish_conf:
+                            signatures[name] = replace(signatures[name], confidence_width=op.width - 1)
             identity_payload["tailskip"] = {
                 "mode": config.tailskip,
                 "cutoff": tailskip_cutoff,

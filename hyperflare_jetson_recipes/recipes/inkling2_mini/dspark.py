@@ -872,8 +872,8 @@ class PreparedDSparkRound:
                 top64_scratch = torch.empty((b, 2050), dtype=torch.int32, device=device)
                 top64_cand_keys = torch.empty((b, 2048), dtype=torch.int64, device=device)
                 top64_cand_vals = torch.empty((b, 2048), dtype=torch.float32, device=device)
-                shortlist_scores = torch.empty((b, 64), dtype=torch.float32, device=device)
-                shortlist_ids = torch.empty((b, 64), dtype=torch.int64, device=device)
+                shortlist_scores = torch.zeros((b, 64), dtype=torch.float32, device=device)
+                shortlist_ids = torch.zeros((b, 64), dtype=torch.int64, device=device)
             tailskip_active = self.tailskip_cutoff is not None
             online_prune = tailskip_active and (w > self.tailskip_min_l)
             limits_i64 = limits.to(torch.int64)
