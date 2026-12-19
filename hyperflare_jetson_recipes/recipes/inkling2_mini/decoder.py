@@ -265,10 +265,11 @@ class PreparedInkling2MiniDecoder:
         req_i32 = m.requests.to(torch.int32).contiguous()
         positions_i64 = m.positions.to(torch.int64).contiguous()
         page_table_i32 = m.page_table.to(torch.int32).contiguous()
-        # v3.5 Rank 2B: active-row early exit inside static B==1 prefill (and TailSkip verify) graph
+        # v3.5/v11: active-row early exit inside static B==1 prefill and TailSkip verify (B>=1) graphs.
+        # Metadata.pack packs active verify tokens contiguously into [0 .. live_counts[0]-1] for all B.
         d_active_m = (
             m.live_counts[:1].to(torch.int32).contiguous()
-            if ((is_prefill or (is_verify and self.enable_verify_active_m)) and B == 1)
+            if ((is_prefill and B == 1) or (is_verify and self.enable_verify_active_m))
             else None
         )
 
