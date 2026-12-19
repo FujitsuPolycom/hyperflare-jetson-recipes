@@ -3021,8 +3021,10 @@ void inkling2_sconv_static(
         }
     } else {
         TORCH_CHECK(!fp32_in, "inkling2_sconv_static FP32 input requires T>=128 and even C");
-        dim3 grid_v2((unsigned)((C + 127) / 128), (unsigned)B);
-        inkling2_sm87::inkling2_sconv_static_v2_kernel<<<grid_v2, 128, 0, stream>>>(
+        // v10: For C=2304 (24*96), 96 threads x 24 CTAs = exact 3 CTAs/SM with zero tail wave (vs 18 CTAs @ 128t)!
+        const int thr = ((C % 96) == 0 && (C % 128) != 0) ? 96 : 128;
+        dim3 grid_v2((unsigned)((C + thr - 1) / thr), (unsigned)B);
+        inkling2_sm87::inkling2_sconv_static_v2_kernel<<<grid_v2, thr, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()),
             weight.data_ptr<float>(),
             reinterpret_cast<const __nv_bfloat16 *>(history.data_ptr()),
@@ -3733,7 +3735,9 @@ void inkling2_add3_bf16(
 
 void inkling2_bf16_router_topk8(
     torch::Tensor x, torch::Tensor weight, torch::Tensor bias,
-    torch::Tensor topk_ids, torch::Tensor topk_weights, double route_scale
+    torch::Tensor topk_ids, torch::Tensor topk_weights, double route_scale,
+    c10::optional<torch::Tensor> sync_counter_opt = c10::nullopt,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
 ) {
     const int T = (int)x.size(0);
     const int H = (int)x.size(1);
@@ -3743,9 +3747,31 @@ void inkling2_bf16_router_topk8(
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const auto * xp = reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr());
     const void * wp = weight.data_ptr();
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
     if (T >= 1 && T <= 8 && (is_bf16_w ? ((H & 7) == 0) : ((H & 3) == 0))) {
         auto logits = torch::empty({T, 128}, x.options().dtype(torch::kFloat32));
         float * lp = logits.data_ptr<float>();
+        if (is_bf16_w && (H % 64) == 0 && sync_counter_opt.has_value() && sync_counter_opt->defined()) {
+            const auto * x4 = reinterpret_cast<const uint4 *>(xp);
+            const auto * w4 = reinterpret_cast<const uint4 *>(wp);
+            const float * bp = bias.data_ptr<float>();
+            int32_t * cp = sync_counter_opt->data_ptr<int32_t>();
+            int32_t * ip = topk_ids.data_ptr<int32_t>();
+            float * wtp = topk_weights.data_ptr<float>();
+            const float rs = (float)route_scale;
+            switch (T) {
+                case 1: inkling2_sm87::inkling2_router_tc_topk8_fused_v10_kernel<1, 8><<<8, 256, 0, stream>>>(x4, w4, bp, lp, cp, ip, wtp, H, rs, am); break;
+                case 2: inkling2_sm87::inkling2_router_tc_topk8_fused_v10_kernel<2, 8><<<8, 256, 0, stream>>>(x4, w4, bp, lp, cp, ip, wtp, H, rs, am); break;
+                case 3: inkling2_sm87::inkling2_router_tc_topk8_fused_v10_kernel<3, 8><<<8, 256, 0, stream>>>(x4, w4, bp, lp, cp, ip, wtp, H, rs, am); break;
+                case 4: inkling2_sm87::inkling2_router_tc_topk8_fused_v10_kernel<4, 8><<<8, 256, 0, stream>>>(x4, w4, bp, lp, cp, ip, wtp, H, rs, am); break;
+                case 5: inkling2_sm87::inkling2_router_tc_topk8_fused_v10_kernel<5, 8><<<8, 256, 0, stream>>>(x4, w4, bp, lp, cp, ip, wtp, H, rs, am); break;
+                case 6: inkling2_sm87::inkling2_router_tc_topk8_fused_v10_kernel<6, 8><<<8, 256, 0, stream>>>(x4, w4, bp, lp, cp, ip, wtp, H, rs, am); break;
+                case 7: inkling2_sm87::inkling2_router_tc_topk8_fused_v10_kernel<7, 8><<<8, 256, 0, stream>>>(x4, w4, bp, lp, cp, ip, wtp, H, rs, am); break;
+                case 8: inkling2_sm87::inkling2_router_tc_topk8_fused_v10_kernel<8, 8><<<8, 256, 0, stream>>>(x4, w4, bp, lp, cp, ip, wtp, H, rs, am); break;
+            }
+            return;
+        }
         if (is_bf16_w && T == 8 && (H % 64) == 0) {
             const auto * wbf = reinterpret_cast<const __nv_bfloat16 *>(wp);
             inkling2_sm87::inkling2_router_tc_small_m_kernel<8><<<8, 128, 0, stream>>>(xp, wbf, lp, H);
@@ -4039,7 +4065,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("inkling2_attn_verify_k4v8", &inkling2_attn_verify_k4v8, "SM87 K4V8 Inkling-2 verify Split-K attention");
     m.def("inkling2_topk8_router", &inkling2_topk8_router, "FP32 Top-8 sigmoid+bias router",
           py::arg("logits"), py::arg("bias"), py::arg("topk_ids"), py::arg("topk_weights"), py::arg("route_scale"), py::arg("d_active_m") = c10::nullopt);
-    m.def("inkling2_bf16_router_topk8", &inkling2_bf16_router_topk8, "Fused BF16xFP32 Top-8 router");
+    m.def("inkling2_bf16_router_topk8", &inkling2_bf16_router_topk8, "Fused BF16xFP32 Top-8 router",
+          py::arg("x"), py::arg("weight"), py::arg("bias"), py::arg("topk_ids"), py::arg("topk_weights"), py::arg("route_scale"),
+          py::arg("sync_counter") = c10::nullopt, py::arg("d_active_m") = c10::nullopt);
     m.def("inkling2_cross_pass_probs", &inkling2_cross_pass_probs, "Fused cross-pass matmul + sigmoid");
     m.def("inkling2_bf16_linear_small_m", &inkling2_bf16_linear_small_m, "Small-M BF16 linear avoiding cuBLAS decode");
     m.def("inkling2_bf16_linear_3x", &inkling2_bf16_linear_3x, "v3.5 3x batched BF16 ctrl GEMV");

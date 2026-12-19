@@ -3621,6 +3621,23 @@ static void launch_q4_0_mmvq(
             const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
             const size_t dyn_bytes = (size_t)nb32 * NCOLS * 40;
             if (dyn_bytes <= 30720u) {
+                // v10: Exact-144 warp-tile wo_ud [2304, 3072] (24 CTAs x 6 warps = 144 exact warps = 3 CTAs/SM,
+                // 0 load imbalance, 1 tile/warp: -0.55 ms/rd @ M=4, -0.30 ms/rd @ M=6, 0 spills, bit-exact!)
+                if constexpr (!HAS_GATE && !SOFTCAP_FP32 && NCOLS >= 3 && NCOLS <= 6) {
+                    if (raw_N == 2304 && nb32 == 96) {
+                        constexpr int MIN_BLKS_W6 = (NCOLS <= 4) ? 2 : 1;
+                        static bool w6_carveout = false;
+                        if (!w6_carveout) {
+                            auto k6 = q4_0_tc32_v2_persist_kernel<NCOLS, HAS_GATE, 6, MIN_BLKS_W6, SOFTCAP_FP32>;
+                            cudaFuncSetAttribute(k6, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dyn_bytes);
+                            ensure_max_smem_carveout_q4(k6);
+                            w6_carveout = true;
+                        }
+                        q4_0_tc32_v2_persist_kernel<NCOLS, HAS_GATE, 6, MIN_BLKS_W6, SOFTCAP_FP32><<<24, 192, dyn_bytes, stream>>>(
+                            reinterpret_cast<const uint4 *>(qs), scales, vy, dst, nb32, N, softcap, inv_sc);
+                        return;
+                    }
+                }
                 if (raw_N <= 1024) {
                     static bool w2_carveout = false;
                     if (!w2_carveout) {

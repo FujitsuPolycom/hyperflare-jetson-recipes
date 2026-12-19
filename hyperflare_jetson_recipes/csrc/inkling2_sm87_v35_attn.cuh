@@ -222,7 +222,7 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
             const int ql = q_tile * BQ + (r / G);
             if (ql < q_len) {
                 const __nv_bfloat16 * qp = q_in + ((int64_t)(q_base + ql) * H_q + (kh * G + (r % G))) * 128;
-                qv = __ldg(reinterpret_cast<const uint4 *>(qp) + c);
+                qv = bf16x8_to_f16x8(__ldg(reinterpret_cast<const uint4 *>(qp) + c));
             }
         }
         s.sm_q[r][c ^ (r & 7)] = qv;
@@ -361,7 +361,7 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
             const uint2 ksf2 = s.sm.loop.raw[kw].k_pack.ksf[ki];
             const uint32_t sf_u32 = (ld_w < 8) ? ksf2.x : ksf2.y;
             const uint8_t  sf_byte = static_cast<uint8_t>((sf_u32 >> ld_sf_shift) & 0xFFu);
-            s.sm.loop.kv[kw][ki][ld_w ^ (ki & 7)] = k4x8_scaled_to_bf16x8(k_packed, e4m3_sf_to_half2(sf_byte));
+            s.sm.loop.kv[kw][ki][ld_w ^ (ki & 7)] = k4x8_scaled_to_f16x8(k_packed, e4m3_sf_to_half2(sf_byte));
         }
         sync_kw();
         issue_v_async(kb, inner_kb);
@@ -409,11 +409,11 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
             }
             if constexpr (HALF_ROW) {
                 float d2_0, d3_0, d2_1, d3_1;
-                mma_m16n8k16_bf16(s0[0], s1[0], d2_0, d3_0, qa0, qa1, qa2, qa3, kb0[0], kb0[1], s0[0], s1[0], 0.0f, 0.0f);
-                mma_m16n8k16_bf16(s0[1], s1[1], d2_1, d3_1, qa0, qa1, qa2, qa3, kb0[2], kb0[3], s0[1], s1[1], 0.0f, 0.0f);
+                mma_m16n8k16_f16(s0[0], s1[0], d2_0, d3_0, qa0, qa1, qa2, qa3, kb0[0], kb0[1], s0[0], s1[0], 0.0f, 0.0f);
+                mma_m16n8k16_f16(s0[1], s1[1], d2_1, d3_1, qa0, qa1, qa2, qa3, kb0[2], kb0[3], s0[1], s1[1], 0.0f, 0.0f);
             } else {
-                mma_m16n8k16_bf16(s0[0], s1[0], s2[0], s3[0], qa0, qa1, qa2, qa3, kb0[0], kb0[1], s0[0], s1[0], s2[0], s3[0]);
-                mma_m16n8k16_bf16(s0[1], s1[1], s2[1], s3[1], qa0, qa1, qa2, qa3, kb0[2], kb0[3], s0[1], s1[1], s2[1], s3[1]);
+                mma_m16n8k16_f16(s0[0], s1[0], s2[0], s3[0], qa0, qa1, qa2, qa3, kb0[0], kb0[1], s0[0], s1[0], s2[0], s3[0]);
+                mma_m16n8k16_f16(s0[1], s1[1], s2[1], s3[1], qa0, qa1, qa2, qa3, kb0[2], kb0[3], s0[1], s1[1], s2[1], s3[1]);
             }
         }
 
@@ -554,8 +554,8 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
         lb0 += __shfl_xor_sync(0xFFFFFFFFu, lb0, 2, 4);
         if (act0) l0 += lb0;
 
-        const uint32_t pa0_0 = pack_bf16x2_rn(s0[0], s1[0]);
-        const uint32_t pa2_0 = pack_bf16x2_rn(s0[1], s1[1]);
+        const uint32_t pa0_0 = pack_f16x2_rn(s0[0], s1[0]);
+        const uint32_t pa2_0 = pack_f16x2_rn(s0[1], s1[1]);
         uint32_t pa1_0 = 0u, pa3_0 = 0u;
 
         if constexpr (!HALF_ROW) {
@@ -589,8 +589,8 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
             lb1 += __shfl_xor_sync(0xFFFFFFFFu, lb1, 1, 4);
             lb1 += __shfl_xor_sync(0xFFFFFFFFu, lb1, 2, 4);
             if (act1) l1 += lb1;
-            pa1_0 = pack_bf16x2_rn(s2[0], s3[0]);
-            pa3_0 = pack_bf16x2_rn(s2[1], s3[1]);
+            pa1_0 = pack_f16x2_rn(s2[0], s3[0]);
+            pa3_0 = pack_f16x2_rn(s2[1], s3[1]);
         }
 
         // Stage 5: Dequant V -> s.sm.loop.kv[kw], overlap next K cp.async with P@V!
@@ -606,7 +606,7 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
         for (int dt = 0; dt < TOK_PER_QW; dt += 2) {
             const int ki = qw * TOK_PER_QW + dt + ld_sub;
             const uint2 v_packed = reinterpret_cast<const uint2 *>(&s.sm.loop.raw[kw].v[ki][0])[ld_w];
-            s.sm.loop.kv[kw][ki][ld_w ^ (ki & 7)] = e4m3x8_to_bf16x8(v_packed);
+            s.sm.loop.kv[kw][ki][ld_w ^ (ki & 7)] = e4m3x8_to_f16x8(v_packed);
         }
         sync_kw();
         if (has_next) issue_k_async(kb_next, inner_kb);
@@ -619,23 +619,23 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
             ldmatrix_m8n8x4_trans(vb0, &s.sm.loop.kv[kw][vr][vc ^ (vr & 7)]);
             if constexpr (HALF_ROW) {
                 float d2_0, d3_0, d2_1, d3_1;
-                mma_m16n8k16_bf16(
+                mma_m16n8k16_f16(
                     o_acc0[2 * nc + 0].x, o_acc0[2 * nc + 0].y, d2_0, d3_0,
                     pa0_0, 0u, pa2_0, 0u, vb0[0], vb0[1],
                     o_acc0[2 * nc + 0].x, o_acc0[2 * nc + 0].y, 0.0f, 0.0f
                 );
-                mma_m16n8k16_bf16(
+                mma_m16n8k16_f16(
                     o_acc0[2 * nc + 1].x, o_acc0[2 * nc + 1].y, d2_1, d3_1,
                     pa0_0, 0u, pa2_0, 0u, vb0[2], vb0[3],
                     o_acc0[2 * nc + 1].x, o_acc0[2 * nc + 1].y, 0.0f, 0.0f
                 );
             } else {
-                mma_m16n8k16_bf16(
+                mma_m16n8k16_f16(
                     o_acc0[2 * nc + 0].x, o_acc0[2 * nc + 0].y, o_acc1[2 * nc + 0].x, o_acc1[2 * nc + 0].y,
                     pa0_0, pa1_0, pa2_0, pa3_0, vb0[0], vb0[1],
                     o_acc0[2 * nc + 0].x, o_acc0[2 * nc + 0].y, o_acc1[2 * nc + 0].x, o_acc1[2 * nc + 0].y
                 );
-                mma_m16n8k16_bf16(
+                mma_m16n8k16_f16(
                     o_acc0[2 * nc + 1].x, o_acc0[2 * nc + 1].y, o_acc1[2 * nc + 1].x, o_acc1[2 * nc + 1].y,
                     pa0_0, pa1_0, pa2_0, pa3_0, vb0[2], vb0[3],
                     o_acc0[2 * nc + 1].x, o_acc0[2 * nc + 1].y, o_acc1[2 * nc + 1].x, o_acc1[2 * nc + 1].y
@@ -818,7 +818,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 const int ql = gr / G;
                 const int gg = gr - ql * G;
                 const __nv_bfloat16 * qp = q_in + ((int64_t)(q_base_init + ql) * H_q + (kh * G + gg)) * 128;
-                qv = __ldg(reinterpret_cast<const uint4 *>(qp) + c);
+                qv = bf16x8_to_f16x8(__ldg(reinterpret_cast<const uint4 *>(qp) + c));
             }
             sm.sm_q[lr][c ^ (lr & 7)] = qv;
         }
@@ -932,8 +932,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             const uint8_t  sf_byte = static_cast<uint8_t>((sf_u32 >> ld_sf_shift) & 0xFFu);
             const uint2 v_packed = reinterpret_cast<const uint2 *>(&rs.v[ki][0])[ld_w];
             const int swz = ld_w ^ (ki & 7);
-            sm.sm_k[ki][swz] = k4x8_scaled_to_bf16x8(k_packed, e4m3_sf_to_half2(sf_byte));
-            sm.sm_v[ki][swz] = e4m3x8_to_bf16x8(v_packed);
+            sm.sm_k[ki][swz] = k4x8_scaled_to_f16x8(k_packed, e4m3_sf_to_half2(sf_byte));
+            sm.sm_v[ki][swz] = e4m3x8_to_f16x8(v_packed);
         }
 
         const int pos_q_min_cur = pos_q_max_cta - static_cast<int>((sr_packed >> 18) & 0x3Fu);
@@ -972,8 +972,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 const int kc = 2 * ks + ((lane & 8) >> 3);
                 ldmatrix_m8n8x4(kbv, &sm.sm_k[kr][kc ^ (kr & 7)]);
                 const int j0 = ksub * 2;
-                mma_m16n8k16_bf16(s0[j0  ], s1[j0  ], s2[j0  ], s3[j0  ], qa[0], qa[1], qa[2], qa[3], kbv[0], kbv[1], s0[j0  ], s1[j0  ], s2[j0  ], s3[j0  ]);
-                mma_m16n8k16_bf16(s0[j0+1], s1[j0+1], s2[j0+1], s3[j0+1], qa[0], qa[1], qa[2], qa[3], kbv[2], kbv[3], s0[j0+1], s1[j0+1], s2[j0+1], s3[j0+1]);
+                mma_m16n8k16_f16(s0[j0  ], s1[j0  ], s2[j0  ], s3[j0  ], qa[0], qa[1], qa[2], qa[3], kbv[0], kbv[1], s0[j0  ], s1[j0  ], s2[j0  ], s3[j0  ]);
+                mma_m16n8k16_f16(s0[j0+1], s1[j0+1], s2[j0+1], s3[j0+1], qa[0], qa[1], qa[2], qa[3], kbv[2], kbv[3], s0[j0+1], s1[j0+1], s2[j0+1], s3[j0+1]);
             }
         }
 
@@ -1110,8 +1110,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         uint32_t pa0[K16], pa2[K16];
 #pragma unroll
         for (int ksub = 0; ksub < K16; ++ksub) {
-            pa0[ksub] = pack_bf16x2_rn(s0[ksub * 2], s1[ksub * 2]);
-            pa2[ksub] = pack_bf16x2_rn(s0[ksub * 2 + 1], s1[ksub * 2 + 1]);
+            pa0[ksub] = pack_f16x2_rn(s0[ksub * 2], s1[ksub * 2]);
+            pa2[ksub] = pack_f16x2_rn(s0[ksub * 2 + 1], s1[ksub * 2 + 1]);
         }
 
         rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1, 4));
@@ -1145,8 +1145,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         uint32_t pa1[K16], pa3[K16];
 #pragma unroll
         for (int ksub = 0; ksub < K16; ++ksub) {
-            pa1[ksub] = pack_bf16x2_rn(s2[ksub * 2], s3[ksub * 2]);
-            pa3[ksub] = pack_bf16x2_rn(s2[ksub * 2 + 1], s3[ksub * 2 + 1]);
+            pa1[ksub] = pack_f16x2_rn(s2[ksub * 2], s3[ksub * 2]);
+            pa3[ksub] = pack_f16x2_rn(s2[ksub * 2 + 1], s3[ksub * 2 + 1]);
         }
 
         if (ring_len > 0) {
@@ -1164,10 +1164,10 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 const int vr = ksub * 16 + (lane & 15);
                 uint32_t vb[4];
                 ldmatrix_m8n8x4_trans(vb, &sm.sm_v[vr][vc ^ (vr & 7)]);
-                mma_m16n8k16_bf16(o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w,
+                mma_m16n8k16_f16(o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w,
                                   pa0[ksub], pa1[ksub], pa2[ksub], pa3[ksub], vb[0], vb[1],
                                   o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w);
-                mma_m16n8k16_bf16(o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w,
+                mma_m16n8k16_f16(o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w,
                                   pa0[ksub], pa1[ksub], pa2[ksub], pa3[ksub], vb[2], vb[3],
                                   o_acc[nb1].x, o_acc[nb1].y, o_acc[nb1].z, o_acc[nb1].w);
             }

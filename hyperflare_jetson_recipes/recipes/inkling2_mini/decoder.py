@@ -8,6 +8,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from ignition.preparation.persistent import persistent_copy
+
 from hyperflare_jetson_recipes.components.inkling2_sm87 import (
     add2_bf16,
     add3_bf16,
@@ -136,6 +138,8 @@ class PreparedInkling2MiniDecoder:
         )
         self.num_cross_pass_streams = 4 * (self.config.loop.core_end - self.config.loop.core_start)
         self.qk_scale = self.config.head_dim ** -0.5
+        # v10: 4-byte persistent zero-init atomic counter for single-launch fused TC router + Top-8 (CUDA-Graph & Heliopause safe).
+        self._router_sync_counter = persistent_copy(torch.zeros((1,), dtype=torch.int32, device=device))
 
     def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         """Project normalized BF16 hidden states to FP32 softcapped logits over valid_vocabulary."""
@@ -591,7 +595,8 @@ class PreparedInkling2MiniDecoder:
             # 8. Fused BF16 Top-8 router -> native packed PTQ1_0 + FWHT-128 MoE -> post-MLP sconv
             # In prefill, inkling2_topk8_router writes -1 for padded rows >= d_active_m[0] directly.
             topk_ids, topk_weights = bf16_router_topk8(
-                mlp_in, lw.router_w, lw.router_bias, route_scale=cfg.route_scale, d_active_m=d_active_m
+                mlp_in, lw.router_w, lw.router_bias, route_scale=cfg.route_scale,
+                d_active_m=d_active_m, sync_counter=self._router_sync_counter,
             )
             want_fp32_moe = bool(is_prefill and commit_sconv and T >= 128 and (pl.moe.w13_q26 is not None))
             mlp_raw = pl.moe(

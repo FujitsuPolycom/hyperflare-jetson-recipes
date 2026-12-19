@@ -404,12 +404,16 @@ def op_add3_bf16(
     _inkling2_ext().inkling2_add3_bf16(a, b, c, out, d_active_m)
 
 
-@torch.library.custom_op("inkling2::bf16_router_topk8", mutates_args=("topk_ids", "topk_weights"))
+@torch.library.custom_op("inkling2::bf16_router_topk8", mutates_args=("topk_ids", "topk_weights", "sync_counter"))
 def op_bf16_router_topk8(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor,
     topk_ids: torch.Tensor, topk_weights: torch.Tensor, route_scale: float,
+    sync_counter: torch.Tensor | None = None,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _inkling2_ext().inkling2_bf16_router_topk8(x, weight, bias, topk_ids, topk_weights, route_scale)
+    _inkling2_ext().inkling2_bf16_router_topk8(
+        x, weight, bias, topk_ids, topk_weights, route_scale, sync_counter, d_active_m
+    )
 
 
 @torch.library.custom_op("inkling2::cross_pass_probs", mutates_args=("probs",))
@@ -545,6 +549,7 @@ def bf16_router_topk8(
     route_scale: float = 8.0,
     *,
     d_active_m: torch.Tensor | None = None,
+    sync_counter: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     T = int(x.shape[0])
     ids = torch.empty((T, 8), dtype=torch.int32, device=x.device)
@@ -557,7 +562,10 @@ def bf16_router_topk8(
         )
         op_topk8_router(logits.contiguous(), bias.contiguous(), ids, wts, float(route_scale), d_active_m)
         return ids, wts
-    op_bf16_router_topk8(x.contiguous(), weight.contiguous(), bias.contiguous(), ids, wts, float(route_scale))
+    op_bf16_router_topk8(
+        x.contiguous(), weight.contiguous(), bias.contiguous(), ids, wts, float(route_scale),
+        sync_counter, d_active_m,
+    )
     return ids, wts
 
 

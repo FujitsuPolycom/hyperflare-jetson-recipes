@@ -533,9 +533,9 @@ class PreparedDSparkRound:
         )
 
         V = cfg.valid_vocabulary
-        # Chunk w>=6 target-distribution scoring to width=1 so scores+softmax fit in PyTorch's small pool
-        # instead of triggering an extra 20 MiB large-pool slab in the shared CUDA graph capture pool.
-        target_chunk_width = 1 if width >= 6 else width
+        # Chunk w>=8 target-distribution scoring to width=1 so scores+softmax fit in PyTorch's small pool;
+        # keep w<=6 batched (cw=width) to avoid 6x AirTopP/OnlineSoftmax launch overhead at D=5 (w=6).
+        target_chunk_width = 1 if width >= 8 else width
         self.sampling_layouts = {
             "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, V, chunk_width=target_chunk_width),
             "verify": PreparedStochasticVerification.scratch_layout(batch, width, V, inplace_probs=True),
