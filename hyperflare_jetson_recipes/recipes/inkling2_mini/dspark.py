@@ -1042,6 +1042,19 @@ class PreparedDSparkRound:
             max_query_tokens=w,
         )
 
+        if precomputed_target_embed is not None and b > 1:
+            # Metadata.pack packs live rows across lanes contiguously into [0 .. live_counts[0]-1],
+            # whereas precomputed_target_embed is laid out unpacked as [b, w, H]. Re-index to match.
+            offsets = torch.arange(b * w, device=device)
+            begins = target_meta.query_start_loc[:-1]
+            req_idx = target_meta.requests
+            col_idx = offsets - begins[req_idx]
+            packed_idx = (req_idx * w + col_idx).clamp(0, b * w - 1)
+            live_mask = offsets < target_meta.live_counts[0]
+            precomputed_target_embed = torch.where(
+                live_mask[:, None], precomputed_target_embed[packed_idx], 0
+            ).contiguous()
+
         sample_hidden, logits, auxiliary, sconv_records = self.target_decoder(
             target_meta, return_verify_extras=True, precomputed_embed=precomputed_target_embed,
         )
