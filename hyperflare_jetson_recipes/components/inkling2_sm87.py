@@ -102,6 +102,31 @@ def op_norm_cat_cross_pass_3x(
     )
 
 
+@torch.library.custom_op("inkling2::fused_norm_cat_down", mutates_args=("out",))
+def op_fused_norm_cat_down(
+    hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
+    w_down: torch.Tensor, out: torch.Tensor,
+    stream_idx: int, num_streams: int, eps: float,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_fused_norm_cat_down(
+        hidden, n0, n1, probs, w_down, out, stream_idx, num_streams, eps, d_active_m
+    )
+
+
+@torch.library.custom_op("inkling2::fused_norm_cat_down_3x", mutates_args=("out_q", "out_k", "out_v"))
+def op_fused_norm_cat_down_3x(
+    hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
+    w_q: torch.Tensor, w_k: torch.Tensor, w_v: torch.Tensor,
+    out_q: torch.Tensor, out_k: torch.Tensor, out_v: torch.Tensor,
+    base_stream_idx: int, num_streams: int, eps: float,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_fused_norm_cat_down_3x(
+        hidden, n0, n1, probs, w_q, w_k, w_v, out_q, out_k, out_v, base_stream_idx, num_streams, eps, d_active_m
+    )
+
+
 @torch.library.custom_op("inkling2::gate_mix_rmsnorm_3x", mutates_args=("out_q", "out_k", "out_v"))
 def op_gate_mix_rmsnorm_3x(
     hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
@@ -275,11 +300,12 @@ def op_attn_prefill_k4v8(
     state_rows: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor,
     cu_seqlens_q: torch.Tensor, page_table: torch.Tensor,
     out: torch.Tensor, ring_len: int, window_size: int, max_q_len: int, qk_scale: float,
+    qg_gate: torch.Tensor | None = None,
 ) -> None:
     _inkling2_ext().inkling2_attn_prefill_k4v8(
         q, rel, rpb_rows, sinks, k_cache, ksf_cache, v_cache,
         state_rows, starts, lengths, cu_seqlens_q, page_table, out,
-        ring_len, window_size, max_q_len, qk_scale,
+        ring_len, window_size, max_q_len, qk_scale, qg_gate,
     )
 
 
