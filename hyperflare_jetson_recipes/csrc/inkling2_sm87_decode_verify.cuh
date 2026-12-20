@@ -193,6 +193,185 @@ __global__ void inkling2_topk8_router_v2_kernel(
 }
 
 // ===========================================================================
+// 5b. v10 Single-Launch Fused TC Router + Top-8 (M = 1..8, E = 128, H % 64 == 0)
+// ===========================================================================
+// Grid: (8,) = 1 CTA/SM, Block: 256 (8 warps = 1 warp/token for parallel Top-8 epilogue!).
+// Each CTA computes 16 experts x M tokens via uint4 ld_cs + ldmatrix + mma.m16n8k16, writes
+// to L2-hot logits[M, 128], atomically increments sync_counter (persistent 4B, init 0), and
+// the last CTA (prev == 7) resets *sync_counter = 0 and runs Top-8 in 1 parallel pass!
+// Zero spills (REG: 56), bit-exact topk_ids, 100% CUDA Graph & Heliopause safe.
+__device__ __forceinline__ uint4 router_ld_cs_u4(const uint4 * ptr) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+}
+
+template <int M, int WARPS = 8>
+__launch_bounds__(WARPS * 32, 3)
+__global__ void inkling2_router_tc_topk8_fused_v10_kernel(
+    const uint4 * __restrict__ x4,         // [M, H/8] BF16
+    const uint4 * __restrict__ w4,         // [128, H/8] BF16
+    const float * __restrict__ bias,       // [128]
+    float * __restrict__ logits_scratch,   // [M, 128]
+    int32_t * __restrict__ sync_counter,   // [1] persistent, init 0
+    int32_t * __restrict__ topk_ids,       // [M, 8]
+    float * __restrict__ topk_weights,     // [M, 8]
+    const int H,
+    const float route_scale,
+    const int32_t * __restrict__ d_active_m
+) {
+    static_assert(M >= 1 && M <= 8, "M must be 1..8");
+    __shared__ uint4 sm_w[WARPS][16][8];
+    __shared__ float sm_red[WARPS][16][8];
+    __shared__ int sm_is_last;
+
+    const int e_base = (int)blockIdx.x * 16; // 8 CTAs cover all 128 experts
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int r_sub = lane >> 3;
+    const int k_u4  = lane & 7;
+    const int ldm_row = lane & 15;
+    const int ldm_half = lane >> 4;
+
+    const int k8 = H >> 3;
+    const int k64_tot = H >> 6;
+    const uint32_t * x32 = reinterpret_cast<const uint32_t *>(x4);
+    const int k2 = H >> 1;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const int r0 = e_base +  0 + r_sub;
+    const int r1 = e_base +  4 + r_sub;
+    const int r2 = e_base +  8 + r_sub;
+    const int r3 = e_base + 12 + r_sub;
+
+    int kb = warp;
+    if (kb < k64_tot) {
+        const int col0 = kb * 8 + k_u4;
+        uint4 w_r0 = router_ld_cs_u4(w4 + (int64_t)r0 * k8 + col0);
+        uint4 w_r1 = router_ld_cs_u4(w4 + (int64_t)r1 * k8 + col0);
+        uint4 w_r2 = router_ld_cs_u4(w4 + (int64_t)r2 * k8 + col0);
+        uint4 w_r3 = router_ld_cs_u4(w4 + (int64_t)r3 * k8 + col0);
+#pragma unroll 1
+        for (; kb < k64_tot; kb += WARPS) {
+            sm_w[warp][ 0 + r_sub][k_u4 ^ (( 0 + r_sub) & 7)] = w_r0;
+            sm_w[warp][ 4 + r_sub][k_u4 ^ (( 4 + r_sub) & 7)] = w_r1;
+            sm_w[warp][ 8 + r_sub][k_u4 ^ (( 8 + r_sub) & 7)] = w_r2;
+            sm_w[warp][12 + r_sub][k_u4 ^ ((12 + r_sub) & 7)] = w_r3;
+            __syncwarp();
+
+            const int kb_nxt = kb + WARPS;
+            if (kb_nxt < k64_tot) {
+                const int col_n = kb_nxt * 8 + k_u4;
+                w_r0 = router_ld_cs_u4(w4 + (int64_t)r0 * k8 + col_n);
+                w_r1 = router_ld_cs_u4(w4 + (int64_t)r1 * k8 + col_n);
+                w_r2 = router_ld_cs_u4(w4 + (int64_t)r2 * k8 + col_n);
+                w_r3 = router_ld_cs_u4(w4 + (int64_t)r3 * k8 + col_n);
+            }
+
+            const uint32_t * xr = (gid < M) ? (x32 + (int64_t)gid * k2 + kb * 32) : nullptr;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const uint32_t b0 = (gid < M) ? __ldg(xr + ks * 8 + tid) : 0u;
+                const uint32_t b1 = (gid < M) ? __ldg(xr + ks * 8 + 4 + tid) : 0u;
+                const int col_u4 = (ks * 2 + ldm_half) ^ (ldm_row & 7);
+                uint32_t A[4];
+                ldmatrix_m8n8x4(A, &sm_w[warp][ldm_row][col_u4]);
+                mma_m16n8k16_bf16(d0, d1, d2, d3, A[0], A[1], A[2], A[3], b0, b1, d0, d1, d2, d3);
+            }
+            __syncwarp();
+        }
+    }
+
+    const int c0 = 2 * tid, c1 = c0 + 1;
+    if (c0 < M) { sm_red[warp][gid][c0] = d0; sm_red[warp][gid + 8][c0] = d2; }
+    if (c1 < M) { sm_red[warp][gid][c1] = d1; sm_red[warp][gid + 8][c1] = d3; }
+    __syncthreads();
+
+    const int flat = threadIdx.x;
+    if (flat < 16 * M) {
+        const int m = flat >> 4;
+        const int r = flat & 15;
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) tot += sm_red[w][r][m];
+        logits_scratch[(int64_t)m * 128 + e_base + r] = tot;
+    }
+
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int prev = atomicAdd(sync_counter, 1);
+        const int is_last = (prev == 7) ? 1 : 0;
+        if (is_last) *sync_counter = 0;
+        sm_is_last = is_last;
+    }
+    __syncthreads();
+    if (!sm_is_last) return;
+
+    constexpr float NEG_LOG2E = -1.4426950408889634f;
+    const int active_m = (d_active_m != nullptr) ? (*d_active_m) : M;
+    for (int tok = warp; tok < M; tok += WARPS) {
+        if (tok >= active_m) {
+            if (lane < 8) {
+                topk_ids[(int64_t)tok * 8 + lane] = -1;
+                topk_weights[(int64_t)tok * 8 + lane] = 0.0f;
+            }
+            continue;
+        }
+        const float * lp = logits_scratch + (int64_t)tok * 128;
+        float s[4], sb[4];
+        int idx[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = i * 32 + lane;
+            const float sig = 1.0f / (1.0f + exp2f(lp[e] * NEG_LOG2E));
+            s[i] = sig;
+            sb[i] = sig + __ldg(bias + e);
+            idx[i] = e;
+        }
+
+        int my_id = 0;
+        float my_s = 0.0f;
+        float sum_s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float best_v = -1e30f;
+            int best_e = 0;
+            float best_s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (sb[i] > best_v || (sb[i] == best_v && idx[i] < best_e)) {
+                    best_v = sb[i]; best_e = idx[i]; best_s = s[i];
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off, 32);
+                const int oe   = __shfl_xor_sync(0xFFFFFFFFu, best_e, off, 32);
+                const float os = __shfl_xor_sync(0xFFFFFFFFu, best_s, off, 32);
+                if (ov > best_v || (ov == best_v && oe < best_e)) {
+                    best_v = ov; best_e = oe; best_s = os;
+                }
+            }
+            if (lane == k) { my_id = best_e; my_s = best_s; }
+            sum_s += best_s;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (idx[i] == best_e) sb[i] = -1e30f;
+            }
+        }
+        if (lane < 8) {
+            const float inv = route_scale / (sum_s + 1e-20f);
+            topk_ids[(int64_t)tok * 8 + lane] = my_id;
+            topk_weights[(int64_t)tok * 8 + lane] = my_s * inv;
+        }
+    }
+}
+
+// ===========================================================================
 // 6. Optimized Causal k=4 Short Convolutions (sconv_static / pair / dynamic / commit)
 // ===========================================================================
 // Fixes:
@@ -215,7 +394,7 @@ __global__ void inkling2_sconv_static_v2_kernel(
     const int B
 ) {
     constexpr float INV_SQRT_5 = 0.4472135954999579f;
-    const int c = blockIdx.x * 128 + threadIdx.x;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
     if (c >= C) return;
 
@@ -271,7 +450,7 @@ __global__ void inkling2_sconv_static_pair_v2_kernel(
     const int B
 ) {
     constexpr float INV_SQRT_5 = 0.4472135954999579f;
-    const int c = blockIdx.x * 128 + threadIdx.x;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
     const int sel = blockIdx.z;
     if (c >= C) return;

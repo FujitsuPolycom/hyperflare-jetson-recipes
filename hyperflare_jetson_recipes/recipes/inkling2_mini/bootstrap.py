@@ -7,9 +7,12 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+import gc
 import hashlib
 import json
+import math
 from pathlib import Path
+import statistics
 
 import torch
 
@@ -42,9 +45,11 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
+from hyperflare_jetson_recipes.components.disk_embed import DiskQ4EmbedState
 from hyperflare_jetson_recipes.components.fa2_sm87 import FA2SM87Workspace
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
 from hyperflare_jetson_recipes.components.runtime_helpers import (
+    Metadata,
     PreparedBatch,
     PreparedGeneration,
     PreparedMaintenance,
@@ -63,7 +68,13 @@ from .frontend import (
     prepare as prepare_frontend_config,
     runtime_assets as frontend_runtime_assets,
 )
-from .pool import ContinuationPool, continuation_layout, page_bytes
+from .pool import (
+    ContinuationPool,
+    DEFAULT_DRAFT_GLOBAL_RING_LEN,
+    DRAFT_KV_MODES,
+    continuation_layout,
+    page_bytes,
+)
 from .vision import (
     FEATURES,
     PATCHES,
@@ -111,6 +122,94 @@ class Inkling2MiniParameters(RecipeParameters):
         help="M=2 B4b_10 IMAD percentage (100 = tight_reg 32w/SM peak speed, 0 = low-power oc3-free)",
     )
 
+    offload_embed_disk: bool = param(
+        False,
+        flag="--offload-embed-disk",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help=(
+            "export model.llm.embed.weight (247 MiB Q4_0) as a native Helios IDENTITY NVFP4_E4M3_GLOBAL "
+            "disk-backed EngramTable instead of keeping it resident in VRAM (100% bit-exact)"
+        ),
+    )
+
+    draft_kv_mode: str = param(
+        "paged",
+        flag="--draft-kv-mode",
+        group="advanced options",
+        metavar="MODE",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help=(
+            "DSpark draft KV placement: 'paged' (all 3 layers in global KV pages), "
+            "'swa_ring' (100% bit-exact: local SWA layers {0,2} in per-row ring, global layer 1 paged; -18.2% page_bytes), "
+            "'ring_all' (TV=0 target-exact: all 3 DSpark layers in per-row rings, omit draft_kv pages; -27.3% page_bytes)"
+        ),
+    )
+
+    draft_global_ring_len: int = param(
+        DEFAULT_DRAFT_GLOBAL_RING_LEN,
+        flag="--draft-global-ring-len",
+        group="advanced options",
+        metavar="TOKENS",
+        value_type=int,
+        min_value=PAGE_TOKENS,
+        scope=ParameterScope.COMBINE,
+        help=f"ring buffer length (multiple of {PAGE_TOKENS}) for DSpark global layer 1 in --draft-kv-mode ring_all",
+    )
+
+    tailskip: str = param(
+        "off",
+        flag="--tailskip",
+        group="advanced options",
+        choices=("off", "auto", "on"),
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="off",
+        help=(
+            "prune low-survival speculative verification tails via causal confidence cutoff "
+            "(auto calibrates from same-graph verify latency at floor max(min_l, 2))"
+        ),
+        status_label=lambda v: f"tailskip ({v})" if v != "off" else None,
+    )
+
+    tailskip_min_survival: float | None = param(
+        None,
+        flag="--tailskip-min-survival",
+        value_type=float,
+        min_value=0.0,
+        max_value=1.0,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        help="explicit cumulative survival cutoff in (0, 1] for --tailskip on",
+    )
+
+    tailskip_min_l: int = param(
+        2,
+        flag="--tailskip-min-l",
+        value_type=int,
+        min_value=1,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        help="minimum admitted speculative token length per active lane before TailSkip pruning",
+    )
+
+    tailskip_publish_confidence: bool = param(
+        False,
+        flag="--tailskip-publish-confidence",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        requires_speculation=True,
+        default_label="off",
+        help=(
+            "publish proposal_confidence with -1.0 economic-cut sentinels (requires a Flare runtime "
+            "with flare-local-inference#93; omit for unmodified stock flare run)"
+        ),
+    )
+
     def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Inkling2MiniParameters:
         explicit = explicit_flags_from_args(args)
         resolved = super().resolve(args, configuration, alias, context)
@@ -133,6 +232,26 @@ class Inkling2MiniParameters(RecipeParameters):
             raise UsageError(
                 f"unsupported --moe-b4-m2-imad {resolved.moe_b4_m2_imad!r}; expected 0 or 100"
             )
+        if resolved.draft_kv_mode not in DRAFT_KV_MODES:
+            raise UsageError(
+                f"unsupported --draft-kv-mode {resolved.draft_kv_mode!r}; expected one of {DRAFT_KV_MODES}"
+            )
+        if int(resolved.draft_global_ring_len) <= 0 or int(resolved.draft_global_ring_len) % PAGE_TOKENS != 0:
+            raise UsageError(
+                f"--draft-global-ring-len must be a positive multiple of {PAGE_TOKENS}, got {resolved.draft_global_ring_len}"
+            )
+        if resolved.tailskip not in ("off", "auto", "on"):
+            raise UsageError(f"unsupported --tailskip {resolved.tailskip!r}; expected 'off', 'auto', or 'on'")
+        if resolved.tailskip_min_survival is not None:
+            if not (math.isfinite(resolved.tailskip_min_survival) and 0.0 < resolved.tailskip_min_survival <= 1.0):
+                raise UsageError("--tailskip-min-survival must be finite and in (0.0, 1.0]")
+            if resolved.tailskip != "on":
+                raise UsageError("--tailskip-min-survival requires --tailskip on")
+        if type(resolved.tailskip_min_l) is not int or resolved.tailskip_min_l < 1:
+            raise UsageError("--tailskip-min-l must be an integer >= 1")
+        drafting = resolved.speculation is not None and resolved.speculation.draft_tokens > 0
+        if resolved.tailskip != "off" and not drafting:
+            raise UsageError("--tailskip requires positive DSpark draft depth (--mtp-draft-tokens >= 1)")
         return resolved
 
     def adjust_rank_costs(self, costs, context):
@@ -140,16 +259,35 @@ class Inkling2MiniParameters(RecipeParameters):
         chunk = context.root.prefill_chunk
         extra_ring_bytes = 40 * (chunk - 128) * 1600
         extra_graph_bytes = 0
-        if chunk >= 512:
-            # H1_BF16 frees -3.3 MiB q8_32; +8 MiB above chunk=384 covers M=512 transient scratch cleanly.
+        if chunk >= 1024:
+            extra_graph_bytes = 48 << 20
+        elif chunk >= 768:
+            extra_graph_bytes = 36 << 20
+        elif chunk >= 512:
+            # H1_BF16 + v6 fused W13 (no inter_sorted) covers M=512 transient scratch cleanly.
             extra_graph_bytes = 24 << 20
         elif chunk >= 384:
             extra_graph_bytes = 16 << 20
-        if extra_ring_bytes == 0 and extra_graph_bytes == 0:
+        page_delta = 0
+        if context.root.speculation is not None:
+            mode = self.draft_kv_mode
+            draft_page_layer_bytes = PAGE_TOKENS * 8 * (64 + 8 + 128)  # 204,800 B per K4V8 DSpark layer
+            ring_local_len = max(1024, ((chunk + PAGE_TOKENS - 1) // PAGE_TOKENS) * PAGE_TOKENS)
+            if mode == "swa_ring":
+                # Move 2 local DSpark layers out of global pages (-409.6 KB/page) into per-row ring (+2*ring_local_len*1600 - 409.6 KB).
+                page_delta = -2 * draft_page_layer_bytes
+                extra_ring_bytes += 2 * ring_local_len * 1600 - 2 * draft_page_layer_bytes
+            elif mode == "ring_all":
+                # Move all 3 DSpark layers out of global pages (-614.4 KB/page) into per-row rings.
+                ring_global_len = max(int(self.draft_global_ring_len), ring_local_len)
+                page_delta = -3 * draft_page_layer_bytes
+                extra_ring_bytes += (2 * ring_local_len + ring_global_len) * 1600 - 3 * draft_page_layer_bytes
+        if extra_ring_bytes == 0 and extra_graph_bytes == 0 and page_delta == 0:
             return costs
         return replace(
             costs,
             state_row_bytes=costs.state_row_bytes + extra_ring_bytes,
+            page_bytes=costs.page_bytes + page_delta,
             graph_bytes=costs.graph_bytes + extra_graph_bytes,
             image_state_row_bytes=(
                 costs.image_state_row_bytes + extra_ring_bytes
@@ -164,7 +302,7 @@ def _default_parameters() -> Inkling2MiniParameters:
     return RECIPE.parameters
 
 
-_SPARSE_SPECULATIVE_WIDTHS = (1, 2, 4, 8)
+_SPARSE_SPECULATIVE_WIDTHS = (1, 2, 4, 6, 8)
 
 
 @dataclass(frozen=True)
@@ -203,6 +341,421 @@ class PreparationConfig(BasePreparationConfig):
     def completion_token_capacity(self) -> int:
         return max((w for _, w in self.speculative_shapes), default=1) if self.dspark else 1
 
+    @property
+    def tailskip(self) -> str:
+        return self.parameters.tailskip
+
+    @property
+    def tailskip_min_survival(self) -> float | None:
+        return self.parameters.tailskip_min_survival
+
+    @property
+    def tailskip_min_l(self) -> int:
+        return self.parameters.tailskip_min_l
+
+
+def derive_tailskip_cutoff(t_floor_ms: float, t_full_ms: float, steps: int = 6) -> float | None:
+    """Derive a causal survival cutoff from paired same-graph verify timings.
+
+    Returns ``None`` (AUTO-OFF, unmodified stock graph) for invalid or non-finite timings
+    and on flat or low-slope hardware where skipping dead verify rows does not save enough
+    time to justify pruning.
+    """
+    if type(steps) is not int or steps < 1:
+        return None
+    if not (math.isfinite(t_floor_ms) and math.isfinite(t_full_ms)):
+        return None
+    if not (t_floor_ms > 0.0 and t_full_ms > 0.0):
+        return None
+    slope_ratio = t_full_ms / t_floor_ms
+    delta_t_ms = (t_full_ms - t_floor_ms) / float(steps)
+    t_typ_ms = 0.5 * (t_full_ms + t_floor_ms)
+    if slope_ratio < 1.15 or delta_t_ms < 0.40 or (delta_t_ms / t_typ_ms) < 0.025:
+        return None
+    return round(min(max(2.0 * (delta_t_ms / t_typ_ms), 0.08), 0.22), 4)
+
+
+def _calibrate_tailskip_cutoff(
+    forwards,
+    *,
+    config: PreparationConfig,
+    cfg: Inkling2MiniConfig,
+    blocks: int,
+    device: torch.device,
+    pool: ContinuationPool,
+    core_storage=None,
+    progress=None,
+) -> float | None:
+    """Configure or auto-calibrate TailSkip across prepared DSpark speculative rounds.
+
+    In ``auto`` mode, captures one disposable ``B=1`` verify CUDA graph strictly inside
+    ``core_storage.transient()`` + local ``MemPool`` so zero calibration bytes leak into
+    ``graph_pool``, measures paired same-graph latency at ``min_l_cal = max(min_l, 2)``
+    versus ``p_cal = max(speculative_widths)`` using distinct token IDs so MoE routing
+    activates realistic expert unions, and configures all speculative rounds accordingly.
+    """
+    def _emit(msg: str) -> None:
+        if progress is not None:
+            progress(msg)
+        else:
+            print(msg, flush=True)
+
+    if config.tailskip == "off":
+        return None
+    rounds = [f for f in forwards.values() if isinstance(f, PreparedDSparkRound)]
+    if not rounds:
+        raise ValueError(f"--tailskip {config.tailskip} found no prepared DSpark speculative rounds")
+
+    if config.tailskip == "on":
+        cutoff = 0.15 if config.tailskip_min_survival is None else float(config.tailskip_min_survival)
+        for op in rounds:
+            op.set_tailskip(cutoff, config.tailskip_min_l)
+        _emit(f"TailSkip explicit ON: min_survival={cutoff:.4f} min_l={config.tailskip_min_l}")
+        return cutoff
+
+    min_l_cal = max(int(config.tailskip_min_l), 2)
+    b1 = [op for op in rounds if op.batch == 1 and op.width > min_l_cal]
+    if not b1:
+        _emit(
+            f"TailSkip auto-calibration skipped (no B=1 speculative round with width > {min_l_cal}) "
+            "-> AUTO-OFF (unmodified stock graph)"
+        )
+        return None
+
+    cand = next((op for op in b1 if op.width == 8), None) or max(b1, key=lambda op: op.width)
+    p_cal = int(cand.width)
+    steps = p_cal - min_l_cal
+    verify_decoder = cand.target_decoder
+    transient_ctx = nullcontext() if core_storage is None else core_storage.transient()
+    cal_stream = _warmup_stream(device)
+
+    def _run_calibration() -> tuple[float, float, float, float]:
+        from hyperflare_jetson_recipes.components.inkling2_sm87 import bf16_linear, op_dspark_recurrent_gate
+        from hyperflare_jetson_recipes.components.pq2_q8_linear import (
+            op_q4_0_folded_head_add_softcap_fp32,
+            op_q4_0_folded_head_top64_fp32,
+            q4_0_embedding,
+        )
+        from ignition.components.sampling import RUNNING
+
+        prev_active_m = verify_decoder.enable_verify_active_m
+        verify_decoder.enable_verify_active_m = True
+
+        # Save row-0 request & input fields mutated only during disposable full-round calibration.
+        req = cand.requests
+        inp = cand.inputs
+        saved_req = (
+            req.status[:1].clone(),
+            req.generation[:1].clone(),
+            req.parameters[:1].clone(),
+            req.top_k[:1].clone(),
+        )
+        saved_inp = (
+            inp.row_slot_ids[:1].clone(),
+            inp.row_generations[:1].clone(),
+            inp.live_rows.clone(),
+            inp.query_lengths[:1].clone(),
+        )
+        try:
+            # Distinct non-degenerate token IDs + nonzero context position so all K_top=8
+            # experts per token route realistically (avoiding collapsed identical-token routing).
+            full_tokens = torch.tensor(
+                [(100 + 997 * i) % cfg.valid_vocabulary for i in range(p_cal)],
+                dtype=torch.int64,
+                device=device,
+            )
+            starts = torch.tensor([64], dtype=torch.int64, device=device)
+            lengths = torch.tensor([p_cal], dtype=torch.int32, device=device)
+            query_start_loc = torch.tensor([0, p_cal], dtype=torch.int32, device=device)
+            live_counts = torch.tensor([p_cal, 1], dtype=torch.int32, device=device)
+            state_rows = torch.tensor([1], dtype=torch.int64, device=device)
+            requests_idx = torch.zeros((p_cal,), dtype=torch.int64, device=device)
+            sample_indices = torch.arange(p_cal, dtype=torch.int64, device=device)
+            positions = (64 + sample_indices).to(torch.int64)
+            page_table = torch.full((1, blocks), -1, dtype=torch.int32, device=device)
+            page_table[0, 0] = 0
+            if blocks > 1:
+                page_table[0, 1] = 1
+            token_ids = full_tokens.clone()
+            cal_meta = Metadata(
+                token_ids=token_ids,
+                sample_indices=sample_indices,
+                query_start_loc=query_start_loc,
+                state_rows=state_rows,
+                starts=starts,
+                lengths=lengths,
+                requests=requests_idx,
+                positions=positions,
+                page_table=page_table,
+                token_page_table=page_table.expand(p_cal, -1),
+                live_counts=live_counts,
+                max_query_tokens=p_cal,
+            )
+
+            floor_lengths = torch.tensor([min_l_cal], dtype=torch.int32, device=device)
+            full_lengths = torch.tensor([p_cal], dtype=torch.int32, device=device)
+            floor_cu = torch.tensor([0, min_l_cal], dtype=torch.int32, device=device)
+            full_cu = torch.tensor([0, p_cal], dtype=torch.int32, device=device)
+            floor_live = torch.tensor([min_l_cal, 1], dtype=torch.int32, device=device)
+            full_live = torch.tensor([p_cal, 1], dtype=torch.int32, device=device)
+            floor_pos = torch.where(sample_indices < min_l_cal, 64 + sample_indices, -1).to(torch.int64)
+            full_pos = (64 + sample_indices).to(torch.int64)
+            floor_toks = torch.where(sample_indices < min_l_cal, full_tokens, 0).to(torch.int64)
+
+            def _set_verify_len(is_full: bool) -> None:
+                lengths.copy_(full_lengths if is_full else floor_lengths)
+                query_start_loc.copy_(full_cu if is_full else floor_cu)
+                live_counts.copy_(full_live if is_full else floor_live)
+                positions.copy_(full_pos if is_full else floor_pos)
+                token_ids.copy_(full_tokens if is_full else floor_toks)
+
+            def _time_disposable(step_fn, set_len_fn) -> tuple[float, float]:
+                g = None
+                mp = torch.cuda.MemPool()
+                try:
+                    set_len_fn(True)
+                    torch.cuda.synchronize(device)
+                    with torch.cuda.stream(cal_stream):
+                        step_fn()
+                        verify_decoder.last_auxiliary = None
+                    cal_stream.synchronize()
+
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=mp.id, stream=cal_stream):
+                        step_fn()
+                    verify_decoder.last_auxiliary = None
+                    cal_stream.synchronize()
+
+                    for _ in range(5):
+                        for is_full in (False, True):
+                            with torch.cuda.stream(cal_stream):
+                                set_len_fn(is_full)
+                                g.replay()
+                            cal_stream.synchronize()
+
+                    floor_samples: list[float] = []
+                    full_samples: list[float] = []
+                    ev_start = torch.cuda.Event(enable_timing=True)
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    for pair_idx in range(15):
+                        order = (False, True) if (pair_idx & 1) == 0 else (True, False)
+                        for is_full in order:
+                            with torch.cuda.stream(cal_stream):
+                                set_len_fn(is_full)
+                                ev_start.record(cal_stream)
+                                g.replay()
+                                ev_end.record(cal_stream)
+                            ev_end.synchronize()
+                            ms = float(ev_start.elapsed_time(ev_end))
+                            (full_samples if is_full else floor_samples).append(ms)
+                    return float(statistics.median(floor_samples)), float(statistics.median(full_samples))
+                finally:
+                    verify_decoder.last_auxiliary = None
+                    torch.cuda.synchronize(device)
+                    if g is not None:
+                        g.reset()
+                        del g
+                    del mp
+                    torch.cuda.empty_cache()
+
+            # 1. Verify-decoder-only baseline slope (pass realistic random distinct rows when --offload-embed-disk is active
+            #    so MoE routing spreads across distinct experts rather than collapsing all tokens onto the same 8 experts).
+            if cand.weights.embed is None:
+                _cal_gen = torch.Generator(device="cpu").manual_seed(1337)
+                cal_verify_embed = (torch.randn((p_cal, cfg.hidden), generator=_cal_gen, dtype=torch.float32) * 0.1).to(
+                    device=device, dtype=torch.bfloat16
+                )
+                cal_draft_embed = cal_verify_embed[:1].contiguous()
+            else:
+                cal_verify_embed = None
+                cal_draft_embed = None
+            t_verify_floor, t_verify_full = _time_disposable(
+                lambda: verify_decoder(cal_meta, return_verify_extras=False, precomputed_embed=cal_verify_embed),
+                _set_verify_len,
+            )
+
+            # 2. True end-to-end B=1 speculative round slope (draft backbone + online folded_head/proposal + verify + target_dist).
+            assert cand.draft is not None and cand.weights.dspark is not None
+            dc = cand.dc
+            rec = cand.weights.dspark.recurrent
+            V = cfg.valid_vocabulary
+            H = cfg.hidden
+            blk = dc.block_size
+            softcap = float(cfg.final_logit_softcapping)
+
+            req.status[:1].fill_(RUNNING)
+            req.generation[:1].fill_(1)
+            req.parameters[:1].zero_()
+            req.parameters[0, 0] = 1.0  # temperature
+            req.parameters[0, 1] = 1.0  # top_p
+            req.parameters[0, 3] = 1.0  # repetition
+            req.top_k[:1].zero_()
+            inp.row_slot_ids[:1].zero_()
+            inp.row_generations[:1].fill_(1)
+            inp.live_rows.fill_(1)
+            inp.query_lengths[:1].fill_(p_cal)
+
+            draft_inputs = torch.zeros((1, blk), dtype=torch.int64, device=device)
+            draft_inputs[0, 0] = full_tokens[0]
+            draft_meta = Metadata.pack(
+                starts,
+                torch.tensor([blk], dtype=torch.int32, device=device),
+                state_rows,
+                page_table,
+                draft_inputs,
+                inp.live_rows,
+                token_capacity=blk,
+                sample_count=blk,
+                max_query_tokens=blk,
+            )
+            cal_keep_flags = tuple(
+                torch.ones((1,), dtype=torch.int32, device=device) for _ in range(p_cal - 1)
+            )
+            one_i32 = torch.ones((1,), dtype=torch.int32, device=device)
+            zero_i32 = torch.zeros((1,), dtype=torch.int32, device=device)
+            cal_seed = torch.tensor([12345], dtype=torch.int64, device=device)
+            cal_off = torch.zeros((1,), dtype=torch.int64, device=device)
+            cal_sampled = torch.zeros((1,), dtype=torch.int64, device=device)
+            cal_drafts = torch.zeros((1, p_cal - 1), dtype=torch.int64, device=device)
+            cal_probs = torch.empty((1, p_cal - 1, V), dtype=torch.float32, device=device)
+
+            def _set_full_round_len(is_full: bool) -> None:
+                _set_verify_len(is_full)
+                inp.query_lengths[:1].copy_(full_lengths if is_full else floor_lengths)
+                active_drafts = (p_cal - 1) if is_full else (min_l_cal - 1)
+                for idx, kf in enumerate(cal_keep_flags):
+                    kf.copy_(one_i32 if idx < active_drafts else zero_i32)
+
+            def _full_round_cal_step() -> None:
+                base_logits, pos_hidden, rnn_ctx = cand.draft(draft_meta, precomputed_pending_embed=cal_draft_embed)
+                rnn_state = torch.zeros((1, dc.markov_rank), dtype=torch.bfloat16, device=device)
+                markov_token = full_tokens[:1]
+                prop_scratch = {
+                    name: torch.empty(shape, dtype=dtype, device=device)
+                    for name, (shape, dtype) in cand.proposals[0].layout.items()
+                    if name != "probabilities"
+                }
+                rnn_ctx_rep = rnn_ctx[:, None, :].expand(1, p_cal - 1, H)
+                fixed_all = bf16_linear(
+                    torch.cat((pos_hidden, rnn_ctx_rep), dim=-1).reshape(p_cal - 1, 2 * H),
+                    rec.context_weight,
+                    bias=rec.bias,
+                    fp32_out=True,
+                ).view(1, p_cal - 1, -1)
+                step_logits = torch.empty((1, 1, V), dtype=torch.float32, device=device)
+                if cand._use_top64_shortlist:
+                    top64_scratch = torch.empty((1, 2050), dtype=torch.int32, device=device)
+                    top64_cand_keys = torch.empty((1, 2048), dtype=torch.int64, device=device)
+                    top64_cand_vals = torch.empty((1, 2048), dtype=torch.float32, device=device)
+                    shortlist_scores = torch.zeros((1, 64), dtype=torch.float32, device=device)
+                    shortlist_ids = torch.zeros((1, 64), dtype=torch.int64, device=device)
+                for idx, proposal in enumerate(cand.proposals):
+                    kf = cal_keep_flags[idx]
+                    emb = q4_0_embedding(
+                        rec.embedding.qs, rec.embedding.scales, markov_token.to(torch.int32),
+                        vocab_size=V, hidden_size=dc.markov_rank,
+                    )
+                    dyn = bf16_linear(torch.cat((rnn_state, emb), dim=-1), rec.state_weight, fp32_out=True)
+                    ns = torch.empty_like(rnn_state)
+                    lat = torch.empty_like(rnn_state)
+                    op_dspark_recurrent_gate(dyn, fixed_all[:, idx].contiguous(), rnn_state, ns, lat)
+                    rnn_state = ns
+                    prop_scratch["probabilities"] = cal_probs[:, idx : idx + 1]
+                    if cand._use_top64_shortlist:
+                        op_q4_0_folded_head_top64_fp32(
+                            rec.folded_head.qs, rec.folded_head.scales, lat, rec.folded_bias,
+                            base_logits[:, idx].contiguous(), step_logits.view(1, V),
+                            top64_scratch, top64_cand_keys, top64_cand_vals,
+                            shortlist_scores, shortlist_ids, softcap, d_keep=kf,
+                        )
+                        proposal.run(
+                            prop_scratch,
+                            shortlist_scores=shortlist_scores,
+                            shortlist_ids=shortlist_ids,
+                            candidates=cal_drafts,
+                            seed=cal_seed,
+                            offset=cal_off + 4 * idx,
+                            sampled=cal_sampled,
+                            d_keep=kf,
+                        )
+                    else:
+                        if dc.markov_rank == 256:
+                            op_q4_0_folded_head_add_softcap_fp32(
+                                rec.folded_head.qs, rec.folded_head.scales, lat, rec.folded_bias,
+                                base_logits[:, idx].contiguous(), step_logits.view(1, V), softcap,
+                                d_keep=kf,
+                            )
+                        proposal.run(
+                            prop_scratch,
+                            step_logits,
+                            candidates=cal_drafts,
+                            seed=cal_seed,
+                            offset=cal_off + 4 * idx,
+                            sampled=cal_sampled,
+                            d_keep=kf,
+                        )
+                    cal_drafts[:, idx].copy_(cal_sampled)
+                    markov_token = cal_sampled.clone()
+                if cand._use_top64_shortlist:
+                    del top64_scratch, top64_cand_keys, top64_cand_vals, shortlist_scores, shortlist_ids
+                del step_logits, prop_scratch, base_logits, pos_hidden, rnn_ctx, rnn_state, fixed_all, rnn_ctx_rep
+
+                _, logits = verify_decoder(cal_meta, return_verify_extras=False, precomputed_embed=cal_verify_embed)
+                target_scratch = cand._role_scratch("target", device)
+                cand.target_dist.run(
+                    target_scratch,
+                    logits.view(1, p_cal, V),
+                    candidates=cal_drafts,
+                    token_limits=lengths,
+                    d_active_m=lengths,
+                )
+                del target_scratch, logits
+
+            t_round_floor, t_round_full = _time_disposable(_full_round_cal_step, _set_full_round_len)
+            return t_round_floor, t_round_full, t_verify_floor, t_verify_full
+        finally:
+            req.status[:1].copy_(saved_req[0])
+            req.generation[:1].copy_(saved_req[1])
+            req.parameters[:1].copy_(saved_req[2])
+            req.top_k[:1].copy_(saved_req[3])
+            inp.row_slot_ids[:1].copy_(saved_inp[0])
+            inp.row_generations[:1].copy_(saved_inp[1])
+            inp.live_rows.copy_(saved_inp[2])
+            inp.query_lengths[:1].copy_(saved_inp[3])
+            verify_decoder.enable_verify_active_m = prev_active_m
+            verify_decoder.last_auxiliary = None
+            torch.cuda.synchronize(device)
+
+    pool.clear_for_preparation()
+    try:
+        with torch.no_grad(), transient_ctx:
+            t_floor_ms, t_full_ms, t_v_floor_ms, t_v_full_ms = _run_calibration()
+            gc.collect()
+    finally:
+        pool.clear_for_preparation()
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+
+    cutoff = derive_tailskip_cutoff(t_floor_ms, t_full_ms, steps=steps)
+    for op in rounds:
+        op.set_tailskip(cutoff, config.tailskip_min_l)
+    slope = (t_full_ms / t_floor_ms) if (math.isfinite(t_floor_ms) and t_floor_ms > 0.0) else 0.0
+    dt = (t_full_ms - t_floor_ms) / float(steps) if (math.isfinite(t_floor_ms) and math.isfinite(t_full_ms)) else 0.0
+    v_slope = (t_v_full_ms / t_v_floor_ms) if (math.isfinite(t_v_floor_ms) and t_v_floor_ms > 0.0) else 0.0
+    v_dt = (t_v_full_ms - t_v_floor_ms) / float(steps) if (math.isfinite(t_v_floor_ms) and math.isfinite(t_v_full_ms)) else 0.0
+    status = (
+        f"AUTO-ON min_survival={cutoff:.4f} min_l={config.tailskip_min_l}"
+        if cutoff is not None
+        else "AUTO-OFF (unmodified stock graph)"
+    )
+    _emit(
+        f"TailSkip auto-calibration (P={p_cal}, L={min_l_cal}->{p_cal}): "
+        f"full_round {t_floor_ms:.2f}->{t_full_ms:.2f}ms (slope={slope:.2f}x, delta_t={dt:.2f}ms/tok), "
+        f"verify_only {t_v_floor_ms:.2f}->{t_v_full_ms:.2f}ms (slope={v_slope:.2f}x, delta_t={v_dt:.2f}ms/tok) "
+        f"-> {status}"
+    )
+    return cutoff
+
 
 @with_autotune_effort
 @torch.no_grad()
@@ -222,6 +775,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
 
     moe_layout = config.parameters.moe_weight_layout
     moe_b4_m2_imad = int(config.parameters.moe_b4_m2_imad)
+    offload_embed_disk = bool(config.parameters.offload_embed_disk)
+    draft_kv_mode = str(config.parameters.draft_kv_mode)
+    draft_global_ring_len = int(config.parameters.draft_global_ring_len)
 
     with phase(progress, "Load Inkling-2-Mini PTQ1_0+FWHT128 & Q4_0 weights"), transient_ctx():
         weights = Inkling2MiniWeights.load(
@@ -231,6 +787,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             load_vision=vision_enabled,
             moe_layout=moe_layout,
             moe_b4_m2_imad=moe_b4_m2_imad,
+            offload_embed_disk=offload_embed_disk,
         )
         torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
@@ -244,13 +801,25 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     effective_context = min(config.context, cfg.context_length)
     blocks = (effective_context + PAGE_TOKENS - 1) // PAGE_TOKENS
     slots = request_capacity(config.max_active)
-    layout = continuation_layout(cfg, prefill_chunk=config.prefill_chunk_size, dspark=dspark_enabled)
+    layout = continuation_layout(
+        cfg,
+        prefill_chunk=config.prefill_chunk_size,
+        dspark=dspark_enabled,
+        draft_kv_mode=draft_kv_mode,
+        draft_global_ring_len=draft_global_ring_len,
+    )
     snapshots = max(1, config.snapshot_budget_bytes // layout.row_bytes)
     state_rows = slots + snapshots
 
     pages = config.minimum_pages
     total_memory = torch.cuda.mem_get_info(device)[1]
-    bytes_per_page = page_bytes(cfg, dspark=dspark_enabled)
+    bytes_per_page = page_bytes(
+        cfg,
+        dspark=dspark_enabled,
+        draft_kv_mode=draft_kv_mode,
+        prefill_chunk=config.prefill_chunk_size,
+        draft_global_ring_len=draft_global_ring_len,
+    )
 
     kv_va_budget = total_memory
     row_va_budget = total_memory
@@ -273,20 +842,36 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             device,
             prefill_chunk=config.prefill_chunk_size,
             dspark=dspark_enabled,
+            draft_kv_mode=draft_kv_mode,
+            draft_global_ring_len=draft_global_ring_len,
             storage=core_storage,
             maximum_pages=max(pages, kv_va_budget // bytes_per_page),
             maximum_rows=max(state_rows + 1, row_va_budget // layout.row_bytes),
             backed_slots=min(state_rows + 1, 1 + slots) if core_storage is not None else None,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=cfg.valid_vocabulary, capacity=slots)
+        max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
         inputs = SingleTableBatchInputs.allocate(
-            max(config.prefill_chunk_size, slots, max_spec_tokens), blocks, device, capacity=slots,
+            max_tokens, blocks, device, capacity=slots,
         )
         admission = AdmissionBuffers.allocate(device, vocab_size=cfg.valid_vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + completion_tokens), device=device)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        disk_embed: DiskQ4EmbedState | None = None
+        if offload_embed_disk:
+            assert weights.embed_core_data is not None
+            disk_embed = DiskQ4EmbedState.allocate(
+                cfg.valid_vocabulary,
+                cfg.hidden,
+                max_tokens,
+                device,
+                frame=frame,
+                dspark=dspark_enabled,
+                host_allocator=None if core_storage is None else core_storage.host_allocate,
+                core_data=weights.embed_core_data,
+            )
 
         vision_inputs = vision_prefill = vision_state = None
         if vision_enabled:
@@ -312,7 +897,6 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         if core_storage is not None:
             core_storage.seal_low_window()
 
-        max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
         max_dequant_elems = 1024 * 1024
         ptq1_ws = PTQ1Workspace(
             device,
@@ -350,6 +934,12 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     if weights.layers and weights.layers[0].w13_q26 is not None:
         identity_payload["moe_weight_layout"] = "b4b_10"
         identity_payload["moe_b4_m2_imad"] = int(weights.moe_b4_m2_imad)
+    if offload_embed_disk:
+        identity_payload["offload_embed_disk"] = True
+    if draft_kv_mode != "paged":
+        identity_payload["draft_kv_mode"] = draft_kv_mode
+        if draft_kv_mode == "ring_all":
+            identity_payload["draft_global_ring_len"] = draft_global_ring_len
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
     session = RecordedPreparationSession(
@@ -376,10 +966,17 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         frame_index=frame,
         submission_sequence=sequence,
         **completion.buffers(),
+        **({} if disk_embed is None else disk_embed.buffers()),
         **({} if not vision_enabled else {**vision_inputs.buffers(), **vision_prefill.buffers()}),
     )
 
-    prefill_sizes = (config.prefill_chunk_size,)
+    # Export hybrid prefill ladder largest-first so smaller buckets reuse graph_pool slabs with zero fragmentation.
+    if config.prefill_chunk_size > 512:
+        prefill_sizes = (config.prefill_chunk_size, 128)
+    elif config.prefill_chunk_size >= 512:
+        prefill_sizes = (config.prefill_chunk_size, 64)
+    else:
+        prefill_sizes = (config.prefill_chunk_size,)
     batch_sizes = batch_capacities(config.max_active)
     forwards, signatures = {}, {}
     forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
@@ -409,7 +1006,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 decoder = PreparedInkling2MiniDecoder(
                     weights, pool, tokens=capacity, rows=1, mode="prefill",
                     ptq1_ws=ptq1_ws, device=device, capture_target_layers=target_taps,
-                    vision_state=vision_state,
+                    vision_state=vision_state, disk_embed=disk_embed, sequence=sequence,
                 )
                 batch = PreparedBatch(
                     inputs, requests, rows=1, tokens=capacity, mode="prefill", pool=pool,
@@ -436,7 +1033,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             if not enabled:
                 for capacity in reversed(batch_sizes):
                     decoder = PreparedInkling2MiniDecoder(
-                        weights, pool, tokens=capacity, rows=capacity, mode="decode", ptq1_ws=ptq1_ws, device=device,
+                        weights, pool, tokens=capacity, rows=capacity, mode="decode",
+                        ptq1_ws=ptq1_ws, device=device, disk_embed=disk_embed, sequence=sequence,
                     )
                     batch = PreparedBatch(inputs, requests, rows=capacity, tokens=capacity, mode="decode", pool=pool)
                     gen = PreparedGeneration(
@@ -491,12 +1089,57 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                     batch=b, width=w, max_pages=blocks,
                     ptq1_ws=ptq1_ws, fi_ws=fi_ws,
                     rng=spec_rng, draft_generation=draft_generation, draft_offset=draft_offset,
-                    device=device, session=session,
+                    device=device, session=session, disk_embed=disk_embed,
+                    support_tailskip_early_exit=(config.tailskip != "off"),
                 )
                 add(f"speculative{b}x{w}", op, "speculative", b, w, spec_inputs, enabled=True)
 
     with phase(progress, "Prepare and tune kernels") as stage:
-        tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        if getattr(session, "_recorded_requests", True):
+            tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        else:
+            # Inkling-2-Mini uses custom SM87 CUDA extensions with zero b12x tuning requests.
+            session._tune_status = "ready"
+            tuning = {}
+
+    tailskip_cutoff = None
+    if dspark_enabled and config.tailskip != "off":
+        with phase(progress, "Calibrate TailSkip cutoff"):
+            tailskip_cutoff = _calibrate_tailskip_cutoff(
+                forwards,
+                config=config,
+                cfg=cfg,
+                blocks=blocks,
+                device=device,
+                pool=pool,
+                core_storage=core_storage,
+                progress=progress,
+            )
+        if tailskip_cutoff is not None:
+            if completion_tokens > 1:
+                publish_conf = bool(config.parameters.tailskip_publish_confidence)
+                proposal_confidence = (
+                    torch.zeros((2, slots, completion_tokens - 1), dtype=torch.float32, device=device)
+                    if publish_conf
+                    else None
+                )
+                if proposal_confidence is not None:
+                    buffers["proposal_confidence"] = proposal_confidence
+                for name, op in forwards.items():
+                    if isinstance(op, PreparedDSparkRound) and op.width > 1:
+                        op.set_tailskip(
+                            tailskip_cutoff,
+                            config.tailskip_min_l,
+                            proposal_confidence=proposal_confidence,
+                        )
+                        if publish_conf:
+                            signatures[name] = replace(signatures[name], confidence_width=op.width - 1)
+            identity_payload["tailskip"] = {
+                "mode": config.tailskip,
+                "cutoff": tailskip_cutoff,
+                "min_l": config.tailskip_min_l,
+            }
+            identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -576,6 +1219,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             drafting=dspark_enabled,
             vision=vision_enabled,
             image_slots=config.image_concurrency,
+            embedding_tables=() if disk_embed is None else disk_embed.table_indices,
         ),
     )
     if dspark_enabled:
@@ -587,6 +1231,11 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             speculative_fixed_width=config.speculative_fixed_width,
         )
 
+    offloaded_embed_bytes = (
+        0
+        if weights.embed_core_data is None
+        else int(weights.embed_core_data.qs_nbytes + weights.embed_core_data.scales_nbytes)
+    )
     free, total = torch.cuda.mem_get_info(device)
     memory = dict(
         rank=0,
@@ -594,7 +1243,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         device=config.device,
         weights_bytes=weights.allocated_bytes,
         mapped_host_bytes=0,
-        offloaded_bytes=0,
+        offloaded_bytes=offloaded_embed_bytes,
         continuation_bytes=pool.backing.nbytes,
         state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
@@ -614,6 +1263,15 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         compiled_decoder=False,
         vision_enabled=vision_enabled,
         **({} if vision_state is None else {"vision_feature_bytes": vision_state.arena.nbytes}),
+        **(
+            {}
+            if tailskip_cutoff is None
+            else {
+                "tailskip_mode": config.tailskip,
+                "tailskip_cutoff": tailskip_cutoff,
+                "tailskip_min_l": config.tailskip_min_l,
+            }
+        ),
     )
 
     scratch_zero_tensors = [
@@ -622,8 +1280,23 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         *[t for enc in vision_owners for t in enc.scratch_tensors()],
         *(() if vision_inputs is None else (vision_inputs.vision_pixel_values,)),
         *(() if vision_state is None else (vision_state.arena,)),
+        *(
+            ()
+            if disk_embed is None
+            else (
+                disk_embed.stage0.staged_qs,
+                disk_embed.stage0.staged_scales,
+                *(
+                    ()
+                    if disk_embed.stage1 is None
+                    else (disk_embed.stage1.staged_qs, disk_embed.stage1.staged_scales)
+                ),
+            )
+        ),
     ]
-    rebuild_components = ["embed", "unembed", "embed_norm", "final_norm", "output_query", "cross_pass_queries_t"]
+    rebuild_components = ["unembed", "embed_norm", "final_norm", "output_query", "cross_pass_queries_t"]
+    if weights.embed is not None:
+        rebuild_components.insert(0, "embed")
     if dspark_enabled:
         rebuild_components.append("dspark")
     if vision_enabled:
@@ -644,11 +1317,14 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         server_config=server_config,
         memory_report=memory,
         close_resources=(),
+        core_data=disk_embed,
+        export_events=None if disk_embed is None else disk_embed.events(),
+        embedding_catalog=None if disk_embed is None else disk_embed.resident_catalog(),
         export_zero_ranges=(*completion.zero_ranges(), *storage_ranges(scratch_zero_tensors)),
         resources=(
             weights, pool, requests, inputs, admission, commands, completion,
             ptq1_ws, fi_ws, spec_rng, draft_generation, draft_offset,
-            vision_inputs, vision_prefill, vision_state, *vision_owners,
+            disk_embed, vision_inputs, vision_prefill, vision_state, *vision_owners,
             forwards, compiled, stream, graph_pool, session,
         ),
     )

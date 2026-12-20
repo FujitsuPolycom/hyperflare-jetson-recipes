@@ -16,6 +16,79 @@ from hyperflare_jetson_recipes.components.fa2_sm87 import k4v8_layer_bytes
 
 from .config import DEFAULT_PREFILL_CHUNK, Inkling2MiniConfig, PAGE_TOKENS
 
+DRAFT_KV_MODES = ("paged", "swa_ring", "ring_all")
+DEFAULT_DRAFT_GLOBAL_RING_LEN = 2048
+
+
+@dataclass(frozen=True)
+class DraftKVLayout:
+    """Partition of DSpark layers between global KV pages and per-request continuation rings."""
+
+    mode: str
+    paged_layers: tuple[int, ...] = ()
+    ring_local_layers: tuple[int, ...] = ()
+    ring_local_len: int = 0
+    ring_global_layers: tuple[int, ...] = ()
+    ring_global_len: int = 0
+
+    @property
+    def ring_local_pages(self) -> int:
+        return self.ring_local_len // PAGE_TOKENS
+
+    @property
+    def ring_global_pages(self) -> int:
+        return self.ring_global_len // PAGE_TOKENS
+
+
+def draft_kv_layout(
+    config: Inkling2MiniConfig,
+    *,
+    prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
+    dspark: bool = False,
+    draft_kv_mode: str = "paged",
+    draft_global_ring_len: int = DEFAULT_DRAFT_GLOBAL_RING_LEN,
+) -> DraftKVLayout:
+    """Resolve DSpark KV placement across global KV pages and continuation ring buffers."""
+    if draft_kv_mode not in DRAFT_KV_MODES:
+        raise ValueError(f"Unsupported draft_kv_mode {draft_kv_mode!r}; expected one of {DRAFT_KV_MODES}")
+    if not dspark:
+        return DraftKVLayout(mode=draft_kv_mode)
+    if config.draft is None:
+        raise ValueError("DSpark KV layout requires loaded DraftConfig")
+    dc = config.draft
+    all_layers = tuple(range(dc.num_layers))
+    if draft_kv_mode == "paged":
+        return DraftKVLayout(mode=draft_kv_mode, paged_layers=all_layers)
+
+    local_layers = tuple(i for i in all_layers if i in dc.local_layers)
+    global_layers = tuple(i for i in all_layers if i not in dc.local_layers)
+    # DSpark only attends during speculative draft (never during prefill), and every prefill
+    # chunk <= 1024 writes monotonically without self-collision into a sliding_window ring.
+    min_chunk_aligned = ((prefill_chunk + PAGE_TOKENS - 1) // PAGE_TOKENS) * PAGE_TOKENS
+    ring_local_len = max(dc.sliding_window, min_chunk_aligned)
+    if ring_local_len % PAGE_TOKENS != 0:
+        ring_local_len = ((ring_local_len + PAGE_TOKENS - 1) // PAGE_TOKENS) * PAGE_TOKENS
+
+    if draft_kv_mode == "swa_ring":
+        return DraftKVLayout(
+            mode=draft_kv_mode,
+            paged_layers=global_layers,
+            ring_local_layers=local_layers,
+            ring_local_len=ring_local_len,
+        )
+
+    if draft_global_ring_len <= 0 or draft_global_ring_len % PAGE_TOKENS != 0:
+        raise ValueError(f"draft_global_ring_len must be a positive multiple of {PAGE_TOKENS}, got {draft_global_ring_len}")
+    ring_global_len = max(int(draft_global_ring_len), ring_local_len)
+    return DraftKVLayout(
+        mode=draft_kv_mode,
+        paged_layers=(),
+        ring_local_layers=local_layers,
+        ring_local_len=ring_local_len,
+        ring_global_layers=global_layers,
+        ring_global_len=ring_global_len,
+    )
+
 
 def _k4v8_codec_fields(
     buffer: str,
@@ -47,20 +120,50 @@ def _k4v8_codec_fields(
     return fields
 
 
-def page_specs(config: Inkling2MiniConfig, *, dspark: bool = False):
-    """Yield global K4V8 KV for all 8 trunk global visits, plus optional K4V8 DSpark draft KV."""
+def page_specs(
+    config: Inkling2MiniConfig,
+    *,
+    dspark: bool = False,
+    draft_kv_mode: str = "paged",
+    prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
+    draft_global_ring_len: int = DEFAULT_DRAFT_GLOBAL_RING_LEN,
+):
+    """Yield global K4V8 KV for all 8 trunk global visits, plus optional paged DSpark draft KV."""
     trunk_layer_bytes = k4v8_layer_bytes(PAGE_TOKENS, config.num_kv_heads, config.head_dim)
     yield "global_kv", (config.num_global_visits * trunk_layer_bytes,)
     if dspark:
-        if config.draft is None:
-            raise ValueError("DSpark page layout requires loaded DraftConfig")
-        dc = config.draft
-        draft_layer_bytes = k4v8_layer_bytes(PAGE_TOKENS, dc.num_kv_heads, dc.head_dim)
-        yield "draft_kv", (dc.num_layers * draft_layer_bytes,)
+        dl = draft_kv_layout(
+            config,
+            prefill_chunk=prefill_chunk,
+            dspark=True,
+            draft_kv_mode=draft_kv_mode,
+            draft_global_ring_len=draft_global_ring_len,
+        )
+        if dl.paged_layers:
+            assert config.draft is not None
+            dc = config.draft
+            draft_layer_bytes = k4v8_layer_bytes(PAGE_TOKENS, dc.num_kv_heads, dc.head_dim)
+            yield "draft_kv", (len(dl.paged_layers) * draft_layer_bytes,)
 
 
-def page_bytes(config: Inkling2MiniConfig, *, dspark: bool = False) -> int:
-    return sum(shape[0] for _, shape in page_specs(config, dspark=dspark))
+def page_bytes(
+    config: Inkling2MiniConfig,
+    *,
+    dspark: bool = False,
+    draft_kv_mode: str = "paged",
+    prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
+    draft_global_ring_len: int = DEFAULT_DRAFT_GLOBAL_RING_LEN,
+) -> int:
+    return sum(
+        shape[0]
+        for _, shape in page_specs(
+            config,
+            dspark=dspark,
+            draft_kv_mode=draft_kv_mode,
+            prefill_chunk=prefill_chunk,
+            draft_global_ring_len=draft_global_ring_len,
+        )
+    )
 
 
 def continuation_layout(
@@ -68,8 +171,10 @@ def continuation_layout(
     *,
     prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
     dspark: bool = False,
+    draft_kv_mode: str = "paged",
+    draft_global_ring_len: int = DEFAULT_DRAFT_GLOBAL_RING_LEN,
 ) -> StateLayout:
-    """Per-request continuation state: 40 local K4V8 KV rings, 48x4 sconv histories, global partial page, optional DSpark RNN context."""
+    """Per-request continuation state: 40 local K4V8 KV rings, 48x4 sconv histories, partial pages, optional DSpark rings & RNN context."""
     ring_len = config.ring_len(prefill_chunk)
     n_visits = len(config.visits)
     n_local = config.num_local_visits
@@ -83,8 +188,28 @@ def continuation_layout(
         ("out_sconv", (n_visits, 2, hist_len, config.hidden), torch.bfloat16),
     ]
     if dspark:
+        dl = draft_kv_layout(
+            config,
+            prefill_chunk=prefill_chunk,
+            dspark=True,
+            draft_kv_mode=draft_kv_mode,
+            draft_global_ring_len=draft_global_ring_len,
+        )
+        assert config.draft is not None
+        dc = config.draft
+        draft_page_bytes = k4v8_layer_bytes(PAGE_TOKENS, dc.num_kv_heads, dc.head_dim)
+        if dl.ring_local_layers:
+            regions.append(("draft_local_kv", (len(dl.ring_local_layers), dl.ring_local_pages, draft_page_bytes), torch.uint8))
+        if dl.ring_global_layers:
+            regions.append(("draft_global_kv", (len(dl.ring_global_layers), dl.ring_global_pages, draft_page_bytes), torch.uint8))
         regions.append(("draft_rnn_context", (config.hidden,), torch.bfloat16))
-    for name, shape in page_specs(config, dspark=dspark):
+    for name, shape in page_specs(
+        config,
+        dspark=dspark,
+        draft_kv_mode=draft_kv_mode,
+        prefill_chunk=prefill_chunk,
+        draft_global_ring_len=draft_global_ring_len,
+    ):
         regions.append((name, shape, torch.uint8))
     regions.extend((
         ("last_hidden", (config.hidden,), torch.bfloat16),
@@ -101,6 +226,7 @@ class ContinuationPool(StateStorage):
     visit_to_global: tuple[int, ...]
     visit_to_local: tuple[int, ...]
     dspark: bool = False
+    draft_kv: DraftKVLayout = DraftKVLayout(mode="paged")
 
     @classmethod
     def for_model(
@@ -112,18 +238,39 @@ class ContinuationPool(StateStorage):
         *,
         prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
         dspark: bool = False,
+        draft_kv_mode: str = "paged",
+        draft_global_ring_len: int = DEFAULT_DRAFT_GLOBAL_RING_LEN,
         storage=None,
         maximum_pages: int | None = None,
         maximum_rows: int | None = None,
         backed_slots: int | None = None,
     ) -> ContinuationPool:
-        layout = continuation_layout(config, prefill_chunk=prefill_chunk, dspark=dspark)
+        dl = draft_kv_layout(
+            config,
+            prefill_chunk=prefill_chunk,
+            dspark=dspark,
+            draft_kv_mode=draft_kv_mode,
+            draft_global_ring_len=draft_global_ring_len,
+        )
+        layout = continuation_layout(
+            config,
+            prefill_chunk=prefill_chunk,
+            dspark=dspark,
+            draft_kv_mode=draft_kv_mode,
+            draft_global_ring_len=draft_global_ring_len,
+        )
         maximum = pages if storage is None else maximum_pages
         backing = StateStorage.allocate(
             layout, slots, device, storage=storage, maximum_slots=maximum_rows, backed_slots=backed_slots
         )
         regions = {}
-        for name, shape in page_specs(config, dspark=dspark):
+        for name, shape in page_specs(
+            config,
+            dspark=dspark,
+            draft_kv_mode=draft_kv_mode,
+            prefill_chunk=prefill_chunk,
+            draft_global_ring_len=draft_global_ring_len,
+        ):
             regions[name] = (
                 torch.zeros((pages, *shape), dtype=torch.uint8, device=device)
                 if storage is None
@@ -154,6 +301,7 @@ class ContinuationPool(StateStorage):
             visit_to_global=tuple(v2g),
             visit_to_local=tuple(v2l),
             dspark=dspark,
+            draft_kv=dl,
         )
 
     @property
@@ -163,6 +311,14 @@ class ContinuationPool(StateStorage):
     @property
     def draft_rnn_context(self) -> torch.Tensor:
         return self.region("draft_rnn_context")
+
+    @property
+    def draft_local_kv(self) -> torch.Tensor:
+        return self.region("draft_local_kv")
+
+    @property
+    def draft_global_kv(self) -> torch.Tensor:
+        return self.region("draft_global_kv")
 
     def partial_pages(self):
         return tuple(self.pages.items())
@@ -204,6 +360,9 @@ class ContinuationPool(StateStorage):
     def codec_layout(self, regions, buffers) -> dict:
         """Declare lossless ZKV1/GKV1 CodecLayout separating K4, KSF, FP8-V, and BF16 sconv planes."""
         cfg = self.config
+        dl = getattr(self, "draft_kv", None)
+        if dl is None and cfg.draft is not None:
+            dl = DraftKVLayout(mode="paged", paged_layers=tuple(range(cfg.draft.num_layers)))
         fields: list[dict[str, int | str]] = []
         for r in sorted(self.layout.regions, key=lambda item: item.offset):
             if r.name == "local_kv":
@@ -216,8 +375,21 @@ class ContinuationPool(StateStorage):
                 ))
             elif r.name == "draft_kv" and cfg.draft is not None:
                 dc = cfg.draft
+                n_paged = len(dl.paged_layers) if dl is not None and dl.paged_layers else dc.num_layers
                 fields.extend(_k4v8_codec_fields(
-                    "state_pool", int(r.offset), dc.num_layers, PAGE_TOKENS, dc.num_kv_heads, dc.head_dim,
+                    "state_pool", int(r.offset), n_paged, PAGE_TOKENS, dc.num_kv_heads, dc.head_dim,
+                ))
+            elif r.name == "draft_local_kv" and cfg.draft is not None and dl is not None:
+                dc = cfg.draft
+                fields.extend(_k4v8_codec_fields(
+                    "state_pool", int(r.offset), len(dl.ring_local_layers) * dl.ring_local_pages,
+                    PAGE_TOKENS, dc.num_kv_heads, dc.head_dim,
+                ))
+            elif r.name == "draft_global_kv" and cfg.draft is not None and dl is not None:
+                dc = cfg.draft
+                fields.extend(_k4v8_codec_fields(
+                    "state_pool", int(r.offset), len(dl.ring_global_layers) * dl.ring_global_pages,
+                    PAGE_TOKENS, dc.num_kv_heads, dc.head_dim,
                 ))
             else:
                 enc = c.default_field_encoding(r.name, r.dtype, r.shape)
@@ -233,8 +405,9 @@ class ContinuationPool(StateStorage):
                 ))
             elif name == "cache.draft_kv" and cfg.draft is not None:
                 dc = cfg.draft
+                n_paged = len(dl.paged_layers) if dl is not None and dl.paged_layers else dc.num_layers
                 fields.extend(_k4v8_codec_fields(
-                    name, 0, dc.num_layers, PAGE_TOKENS, dc.num_kv_heads, dc.head_dim,
+                    name, 0, n_paged, PAGE_TOKENS, dc.num_kv_heads, dc.head_dim,
                 ))
             else:
                 tensor = buffers[name]

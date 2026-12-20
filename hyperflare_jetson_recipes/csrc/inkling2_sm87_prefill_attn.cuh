@@ -78,6 +78,101 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     );
 }
 
+__device__ __forceinline__ void mma_m16n8k16_f16(
+    float &d0, float &d1, float &d2, float &d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3)
+    );
+}
+
+__device__ __forceinline__ uint32_t pack_f16x2_rn(float a, float b) {
+    uint32_t r;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+__device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 u) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&u.w));
+    return make_uint4(
+        pack_f16x2_rn(f0.x, f0.y),
+        pack_f16x2_rn(f1.x, f1.y),
+        pack_f16x2_rn(f2.x, f2.y),
+        pack_f16x2_rn(f3.x, f3.y)
+    );
+}
+
+// Zero-F2F exact SM87 FP8 E4M3FN -> FP16x8 (pure FP16x2 HMUL2, zero F2F/F2FP conversions!).
+__device__ __forceinline__ uint4 e4m3x8_to_f16x8(uint2 packed8) {
+    const __half2 scale256 = __float2half2_rn(256.0f);
+    uint4 out;
+    {
+        const uint32_t q = packed8.x;
+        const uint32_t p01 = __byte_perm(q, 0u, 0x4140u);
+        const uint32_t p23 = __byte_perm(q, 0u, 0x4342u);
+        const uint32_t h01 = ((p01 & 0x00800080u) << 8) | ((p01 & 0x007F007Fu) << 7);
+        const uint32_t h23 = ((p23 & 0x00800080u) << 8) | ((p23 & 0x007F007Fu) << 7);
+        const __half2 r01 = __hmul2(*reinterpret_cast<const __half2 *>(&h01), scale256);
+        const __half2 r23 = __hmul2(*reinterpret_cast<const __half2 *>(&h23), scale256);
+        out.x = *reinterpret_cast<const uint32_t *>(&r01);
+        out.y = *reinterpret_cast<const uint32_t *>(&r23);
+    }
+    {
+        const uint32_t q = packed8.y;
+        const uint32_t p01 = __byte_perm(q, 0u, 0x4140u);
+        const uint32_t p23 = __byte_perm(q, 0u, 0x4342u);
+        const uint32_t h01 = ((p01 & 0x00800080u) << 8) | ((p01 & 0x007F007Fu) << 7);
+        const uint32_t h23 = ((p23 & 0x00800080u) << 8) | ((p23 & 0x007F007Fu) << 7);
+        const __half2 r01 = __hmul2(*reinterpret_cast<const __half2 *>(&h01), scale256);
+        const __half2 r23 = __hmul2(*reinterpret_cast<const __half2 *>(&h23), scale256);
+        out.z = *reinterpret_cast<const uint32_t *>(&r01);
+        out.w = *reinterpret_cast<const uint32_t *>(&r23);
+    }
+    return out;
+}
+
+// Zero-F2F exact SM87 K4_int4 * FP8 E4M3 scale -> FP16x8 (pure PRMT + FP16x2 HMUL2, 10-bit mantissa!).
+__device__ __forceinline__ uint4 k4x8_scaled_to_f16x8(uint32_t packed, __half2 sf_h2) {
+    constexpr uint32_t kHi0 = 0x43413E38u;
+    constexpr uint32_t kHi1 = 0x47464544u;
+    constexpr uint32_t kLo0 = 0x00000000u;
+    constexpr uint32_t kLo1 = 0x80808080u;
+    const uint32_t mag = packed & 0x77777777u;
+    const uint32_t mag_a = mag;
+    const uint32_t mag_b = mag >> 16;
+    uint32_t hi_a = __byte_perm(kHi0, kHi1, mag_a);
+    uint32_t hi_b = __byte_perm(kHi0, kHi1, mag_b);
+    const uint32_t lo_a = __byte_perm(kLo0, kLo1, mag_a);
+    const uint32_t lo_b = __byte_perm(kLo0, kLo1, mag_b);
+    hi_a |= prmt_b32(packed << 4, packed, 0xD9C8u) & 0x80808080u;
+    hi_b |= prmt_b32(packed << 4, packed, 0xFBEAu) & 0x80808080u;
+    const uint32_t h0 = __byte_perm(lo_a, hi_a, 0x5140u);
+    const uint32_t h1 = __byte_perm(lo_a, hi_a, 0x7362u);
+    const uint32_t h2 = __byte_perm(lo_b, hi_b, 0x5140u);
+    const uint32_t h3 = __byte_perm(lo_b, hi_b, 0x7362u);
+    const __half2 r0 = __hmul2(*reinterpret_cast<const __half2 *>(&h0), sf_h2);
+    const __half2 r1 = __hmul2(*reinterpret_cast<const __half2 *>(&h1), sf_h2);
+    const __half2 r2 = __hmul2(*reinterpret_cast<const __half2 *>(&h2), sf_h2);
+    const __half2 r3 = __hmul2(*reinterpret_cast<const __half2 *>(&h3), sf_h2);
+    return make_uint4(
+        *reinterpret_cast<const uint32_t *>(&r0),
+        *reinterpret_cast<const uint32_t *>(&r1),
+        *reinterpret_cast<const uint32_t *>(&r2),
+        *reinterpret_cast<const uint32_t *>(&r3)
+    );
+}
+
 __device__ __forceinline__ void ldmatrix_m8n8x4(uint32_t R[4], const void * smem_ptr) {
     const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile(

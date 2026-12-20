@@ -64,7 +64,7 @@ INKLING2_IMAGE_SPEC = ImageProcessorSpec(
         "do_convert_rgb": True,
     },
     image_processor_exact_keys=True,
-    model_fields={"model_type": "inkling2"},
+    model_types=("inkling2", "inkling2_loop"),
     vision_fields={
         "native_patch_size": 20,
         "adapter_merge_size": 2,

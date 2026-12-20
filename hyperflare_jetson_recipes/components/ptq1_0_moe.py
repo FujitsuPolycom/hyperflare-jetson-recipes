@@ -42,6 +42,16 @@ def moe_max_adaptive_tiles(M: int, K_top: int, num_experts: int) -> tuple[int, i
     return max(1, min(num_experts, total)), max(1, total // 17)
 
 
+def moe_max_adaptive_tiles_3b(M: int, K_top: int, num_experts: int) -> tuple[int, int, int]:
+    """Tight CUDA-graph-safe upper bounds (max_t16, max_t32, max_t64) for adaptive 16/32/64 bucketing."""
+    total = M * K_top
+    return (
+        max(1, min(num_experts, total)),
+        max(1, min(num_experts, total // 17)),
+        max(1, total // 33),
+    )
+
+
 @torch.library.custom_op("bonsai::fwht_128_bf16", mutates_args=("dst",))
 def op_fwht_128_bf16(
     src: torch.Tensor, signs: torch.Tensor | None, inverse: bool, dst: torch.Tensor
@@ -327,6 +337,7 @@ def op_moe_ptq1_0_b4b10_decode_bf16(
         "t16_expert", "t16_start", "t16_len",
         "t32_expert", "t32_start", "t32_len",
         "q8_in", "inter_sorted", "q8_inter", "down_slot", "out",
+        "t64_expert", "t64_start", "t64_len",
     ),
 )
 def op_moe_ptq1_0_b4b10_prefill_v35_bf16(
@@ -356,6 +367,9 @@ def op_moe_ptq1_0_b4b10_prefill_v35_bf16(
     out: torch.Tensor,
     skip_quant_in: bool = False,
     d_active_m: torch.Tensor | None = None,
+    t64_expert: torch.Tensor | None = None,
+    t64_start: torch.Tensor | None = None,
+    t64_len: torch.Tensor | None = None,
 ) -> None:
     _ptq1_moe_ext().moe_ptq1_0_b4b10_prefill_v35_bf16(
         x, w13_q26, w13_scales, w2_q26, w2_scales, topk_ids, topk_weights,
@@ -363,6 +377,7 @@ def op_moe_ptq1_0_b4b10_prefill_v35_bf16(
         sorted_slot_ids, t16_expert, t16_start, t16_len,
         t32_expert, t32_start, t32_len,
         q8_in, inter_sorted, q8_inter, down_slot, out, skip_quant_in, d_active_m,
+        t64_expert, t64_start, t64_len,
     )
 
 class PTQ1MoE:
@@ -432,6 +447,7 @@ class PTQ1MoE:
         grouped_chunk_mode: int | None = None,
         pre_q8_in: torch.Tensor | None = None,
         d_active_m: torch.Tensor | None = None,
+        return_fp32: bool = False,
     ) -> torch.Tensor:
         M = int(x.shape[0])
         H = self.hidden_size
@@ -444,8 +460,13 @@ class PTQ1MoE:
         skip_q = pre_q8_in is not None
         if skip_q:
             assert not force_prefill and grouped_chunk_mode is None, "pre_q8_in assumes default M>8 TC / M<=8 decode layout"
+        want_fp32_out = bool(return_fp32 and (self.w13_q26 is not None) and (force_prefill or M > 8) and out is None)
         if out is None:
-            out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+            out = (
+                torch.empty((1,), dtype=torch.bfloat16, device=device)
+                if want_fp32_out
+                else torch.empty((M, H), dtype=torch.bfloat16, device=device)
+            )
 
         # B4b_10 zero-expansion split-weight fast path (decode + verify + zero-LUT prefill):
         if self.w13_q26 is not None:
@@ -470,7 +491,14 @@ class PTQ1MoE:
                     q8_in, inter_bf16, q8_inter, down_slot, out, skip_q,
                 )
                 return out
-            max_t16, max_t32 = moe_max_adaptive_tiles(M, K_top, self.num_experts)
+            if M >= 128:
+                max_t16, max_t32, max_t64 = moe_max_adaptive_tiles_3b(M, K_top, self.num_experts)
+                t64_expert = torch.empty((max_t64,), dtype=torch.int32, device=device)
+                t64_start = torch.empty((max_t64,), dtype=torch.int32, device=device)
+                t64_len = torch.empty((max_t64,), dtype=torch.int32, device=device)
+            else:
+                max_t16, max_t32 = moe_max_adaptive_tiles(M, K_top, self.num_experts)
+                t64_expert = t64_start = t64_len = None
             sorted_slot_ids = torch.empty((T,), dtype=torch.int32, device=device)
             t16_expert = torch.empty((max_t16,), dtype=torch.int32, device=device)
             t16_start = torch.empty((max_t16,), dtype=torch.int32, device=device)
@@ -479,7 +507,19 @@ class PTQ1MoE:
             t32_start = torch.empty((max_t32,), dtype=torch.int32, device=device)
             t32_len = torch.empty((max_t32,), dtype=torch.int32, device=device)
             q8_in_tc = pre_q8_in if skip_q else torch.empty((q8_128_moe_bytes(M, H),), dtype=torch.uint8, device=device)
-            inter_sorted = torch.empty((T, I), dtype=torch.bfloat16, device=device)
+            use_v6_fused = (
+                M >= 128
+                and self.use_fwht128
+                and self.signs_down is not None
+                and (I % 128 == 0)
+                and (H % 128 == 0)
+                and (I // 128 <= 11)
+            )
+            inter_sorted = (
+                torch.empty((1,), dtype=torch.bfloat16, device=device)
+                if use_v6_fused
+                else torch.empty((T, I), dtype=torch.bfloat16, device=device)
+            )
             q8_inter_tc = torch.empty((q8_128_moe_bytes(T, I),), dtype=torch.uint8, device=device)
             down_slot = torch.empty((M, H), dtype=torch.float32, device=device)
             op_moe_ptq1_0_b4b10_prefill_v35_bf16(
@@ -489,8 +529,9 @@ class PTQ1MoE:
                 sorted_slot_ids, t16_expert, t16_start, t16_len,
                 t32_expert, t32_start, t32_len,
                 q8_in_tc, inter_sorted, q8_inter_tc, down_slot, out, skip_q, d_active_m,
+                t64_expert, t64_start, t64_len,
             )
-            return out
+            return down_slot if want_fp32_out else out
 
         if not force_prefill and (grouped_chunk_mode is not None or (2 <= M <= 8)):
             cm = int(grouped_chunk_mode) if grouped_chunk_mode is not None else 1
