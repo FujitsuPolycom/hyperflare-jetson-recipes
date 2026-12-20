@@ -20,7 +20,7 @@ def _inkling2_ext():
         name="hyperflare_inkling2_sm87_cuda",
         sources=[str(src)],
         extra_include_paths=[str(src.parent)],
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
+        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++20"],
         verbose=False,
     )
 

@@ -254,8 +254,9 @@ class PreparedInkling2MiniDecoder:
         is_verify = (self.mode == "verify")
         is_prefill = (self.mode == "prefill")
         commit_sconv = not is_verify
-        # v11 Production Winner: VERIFY_MODE=7 (2 CTAs/SM 2-stage K+V cp.async + warp_active skip, splits=4)
-        verify_splits = 4
+        # v11 Production Winner: VERIFY_MODE=7 (2 CTAs/SM 2-stage K+V cp.async + warp_active skip;
+        # splits=2 for max_q_len <= 4 avoids BQ=4 TailSkip-OFF regression, splits=4 for BQ>=6)
+        verify_splits = 2 if m.max_query_tokens <= 4 else 4
 
         state_rows_i32 = m.state_rows.to(torch.int32).contiguous()
         starts_i32 = m.starts.to(torch.int32).contiguous()

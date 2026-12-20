@@ -3522,10 +3522,12 @@ void inkling2_attn_verify_k4v8(
     float * pop        = partial_o.data_ptr<float>();
     auto * pmlp        = reinterpret_cast<float2 *>(partial_ml.data_ptr());
 
-    // v11 Production Winner: 2 CTAs/SM (SMEM <= 50.5 KiB, 128 regs, 0 B spills, splits=4 -> 16 CTAs on 8 SMs)
-    // with 2-stage K+V cp.async overlap (ASYNC2) and Auto-TailSkip warp_active / warp_has_v1 early exit.
-    const int launch_splits = (partial_o.is_contiguous() && partial_ml.is_contiguous() && num_splits >= 4)
-        ? 4 : (int)num_splits;
+    // v11 Production Winner: 2 CTAs/SM (SMEM <= 50.5 KiB, 128 regs, 0 B spills;
+    // splits=2 for max_q_len <= 4, splits=4 for max_q_len >= 6) with 2-stage K+V cp.async
+    // overlap (ASYNC2) and Auto-TailSkip warp_active / warp_has_v1 early exit.
+    const int target_splits = (max_q_len <= 4) ? 2 : 4;
+    const int launch_splits = (partial_o.is_contiguous() && partial_ml.is_contiguous() && num_splits >= target_splits)
+        ? target_splits : (int)num_splits;
     auto launch_m7 = [&](auto tag_bq, auto tag_qw, auto tag_kw, auto tag_a2, auto tag_tp) {
         constexpr int BQ = decltype(tag_bq)::value;
         constexpr int QW = decltype(tag_qw)::value;

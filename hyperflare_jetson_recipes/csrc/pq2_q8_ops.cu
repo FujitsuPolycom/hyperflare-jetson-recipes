@@ -2528,7 +2528,7 @@ __global__ void q4_0_folded_head_add_softcap_fp32_kernel(
             const float sc_v = fast_softcap_q4_v8(tot, softcap, inv_softcap);
             out_b[row] = sc_v;
             if constexpr (EMIT_MAX) {
-                if (!isnan(sc_v)) my_max = fmaxf(my_max, sc_v);
+                if (isfinite(sc_v)) my_max = fmaxf(my_max, sc_v);
             }
         }
         w_cur = w_nxt;
@@ -2537,14 +2537,25 @@ __global__ void q4_0_folded_head_add_softcap_fp32_kernel(
 
     if constexpr (EMIT_MAX) {
         float wmax = warp_reduce_max(my_max);
-        if (lane == 0 && wmax > -INFINITY) {
+        if (lane == 0 && isfinite(wmax)) {
             atomicMax(d_max_ord + (int64_t)b * 2050, orderable_f32_q4v8(wmax));
         }
     }
 }
 
+__device__ __forceinline__ int l2_top64_bin_q4v8(const float max_v, const float v) {
+    const float d = fmaxf(0.0f, max_v - v);
+    if (d < 48.0f) {
+        return min(1535, __float2int_rd(d * 32.0f));
+    }
+    // Monotonic IEEE-754 log-tail for d in [48.0, +inf):
+    // (__float_as_uint(48.0f) >> 21) == 530; (FLT_MAX >> 21) == 1019 -> bins [1536..2025].
+    const int log_bin = 1536 + (int)(__float_as_uint(d) >> 21) - 530;
+    return max(1536, min(2047, log_bin));
+}
+
 // L2-hot exact top-64 over out_fp32[B, V] (0.80 MB stays 100% L2-resident right after folded_head!).
-// scratch_i32 layout per batch row [2050]: [0]=d_max_ord, [1]=cand_cnt, [2..2049]=g_hist[2048].
+// scratch_i32 layout per batch row [2050]: [0]=d_max_ord, [1]=packed(n_tie<<16 | n_strict), [2..2049]=g_hist[2048].
 __launch_bounds__(256, 4)
 __global__ void l2_top64_hist_q4v8_kernel(
     const float * __restrict__ logits,
@@ -2572,26 +2583,23 @@ __global__ void l2_top64_hist_q4v8_kernel(
     if ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
         for (int idx4 = blockIdx.x * 256 + th; idx4 < v4; idx4 += stride) {
             const float4 q = x4[idx4];
-            int b0 = max(0, min(2047, __float2int_rd((max_v - q.x) * 32.0f)));
-            int b1 = max(0, min(2047, __float2int_rd((max_v - q.y) * 32.0f)));
-            int b2 = max(0, min(2047, __float2int_rd((max_v - q.z) * 32.0f)));
-            int b3 = max(0, min(2047, __float2int_rd((max_v - q.w) * 32.0f)));
-            atomicAdd(&sm_hist[b0], 1);
-            atomicAdd(&sm_hist[b1], 1);
-            atomicAdd(&sm_hist[b2], 1);
-            atomicAdd(&sm_hist[b3], 1);
+            if (isfinite(q.x)) atomicAdd(&sm_hist[l2_top64_bin_q4v8(max_v, q.x)], 1);
+            if (isfinite(q.y)) atomicAdd(&sm_hist[l2_top64_bin_q4v8(max_v, q.y)], 1);
+            if (isfinite(q.z)) atomicAdd(&sm_hist[l2_top64_bin_q4v8(max_v, q.z)], 1);
+            if (isfinite(q.w)) atomicAdd(&sm_hist[l2_top64_bin_q4v8(max_v, q.w)], 1);
         }
         if (blockIdx.x == 0) {
             const int rem = (v4 << 2) + th;
             if (rem < V) {
-                int br = max(0, min(2047, __float2int_rd((max_v - x[rem]) * 32.0f)));
-                atomicAdd(&sm_hist[br], 1);
+                const float vr = x[rem];
+                if (isfinite(vr)) atomicAdd(&sm_hist[l2_top64_bin_q4v8(max_v, vr)], 1);
             }
         }
     } else {
         for (int idx = blockIdx.x * 256 + th; idx < V; idx += stride) {
-            int bin = max(0, min(2047, __float2int_rd((max_v - x[idx]) * 32.0f)));
-            atomicAdd(&sm_hist[bin], 1);
+            const float v = x[idx];
+            if (!isfinite(v)) continue;
+            atomicAdd(&sm_hist[l2_top64_bin_q4v8(max_v, v)], 1);
         }
     }
     __syncthreads();
@@ -2647,20 +2655,33 @@ __global__ void l2_top64_collect_q4v8_kernel(
     const uint32_t mu = static_cast<uint32_t>(sb[0]);
     const uint32_t mask = (mu & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
     const float max_v = (mu == 0u) ? 0.0f : __uint_as_float(mu ^ mask);
-    const float v_floor = (b_cut >= 2047) ? -INFINITY : (max_v - (float)(b_cut + 1) * 0.03125f - 1e-4f);
 
     const float * x = logits + (int64_t)b * V;
     uint64_t * ck = cand_keys + (int64_t)b * MAX_CAND;
     float    * cv = cand_vals + (int64_t)b * MAX_CAND;
-    int32_t  * cnt_ptr = sb + 1;
+    uint32_t * u_cnt = reinterpret_cast<uint32_t *>(sb + 1);
+    const uint32_t max_ties = (MAX_CAND > 64) ? (uint32_t)(MAX_CAND - 64) : 0u;
     const int stride = gridDim.x * 256;
 
+    // Reserve slots [0..63] for strict bins (bin < b_cut, guaranteed < 64 by histogram definition)
+    // and slots [64..MAX_CAND-1] for cutoff-bin ties (bin == b_cut) so ties never crowd out peaks.
     auto emit = [&](const float v, const int idx) {
-        if (v >= v_floor) {
-            const int pos = atomicAdd(cnt_ptr, 1);
-            if (pos < MAX_CAND) {
+        if (!isfinite(v)) return;
+        const int bin = l2_top64_bin_q4v8(max_v, v);
+        if (bin < b_cut) {
+            const uint32_t pos = atomicAdd(u_cnt, 1u) & 0xFFFFu;
+            if (pos < 64u) {
                 ck[pos] = pack_cand_key_q4v8(v, idx);
                 cv[pos] = v;
+            }
+        } else if (bin == b_cut) {
+            if (((*reinterpret_cast<const volatile uint32_t *>(u_cnt)) >> 16) < max_ties) {
+                const uint32_t tpos = atomicAdd(u_cnt, 0x10000u) >> 16;
+                if (tpos < max_ties) {
+                    const uint32_t slot = 64u + tpos;
+                    ck[slot] = pack_cand_key_q4v8(v, idx);
+                    cv[slot] = v;
+                }
             }
         }
     };
@@ -2702,9 +2723,12 @@ __global__ void l2_top64_finish_q4v8_kernel(
     const int th = threadIdx.x;
     const int warp = th >> 5;
     const int lane = th & 31;
-    const int M_total = min(scratch_i32[(int64_t)b * 2050 + 1], MAX_CAND);
+    const uint32_t packed = static_cast<uint32_t>(scratch_i32[(int64_t)b * 2050 + 1]);
+    const int n_strict = min((int)(packed & 0xFFFFu), 64);
+    const int n_tie    = min((int)(packed >> 16), max(0, MAX_CAND - 64));
+    const int M_total  = n_strict + n_tie;
 
-    // Degenerate guard (e.g., all-NaN logits): emit 64 valid unique IDs with -inf scores
+    // Degenerate guard (e.g., <64 finite logits): emit 64 valid unique IDs with -inf scores
     if (M_total < 64) {
         if (th < 64) {
             out_scores[(int64_t)b * 64 + th] = -INFINITY;
@@ -2717,11 +2741,17 @@ __global__ void l2_top64_finish_q4v8_kernel(
     float    my_v[8];
     const uint64_t * pk = cand_keys + (int64_t)b * MAX_CAND;
     const float    * pv = cand_vals + (int64_t)b * MAX_CAND;
+    const int tie_end = 64 + n_tie;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int idx = th + i * 256;
-        if (idx < M_total) { my_k[i] = pk[idx]; my_v[i] = pv[idx]; }
-        else { my_k[i] = 0ULL; my_v[i] = -INFINITY; }
+        if (idx < n_strict || (idx >= 64 && idx < tie_end)) {
+            my_k[i] = pk[idx];
+            my_v[i] = pv[idx];
+        } else {
+            my_k[i] = 0ULL;
+            my_v[i] = -INFINITY;
+        }
     }
 
     __shared__ int sm_wsum[8];

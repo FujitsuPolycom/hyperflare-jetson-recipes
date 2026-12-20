@@ -305,7 +305,7 @@ __global__ void inkling2_router_tc_topk8_fused_v10_kernel(
     if (threadIdx.x == 0) {
         const int prev = atomicAdd(sync_counter, 1);
         const int is_last = (prev == 7) ? 1 : 0;
-        if (is_last) *sync_counter = 0;
+        if (is_last) atomicExch(sync_counter, 0);
         sm_is_last = is_last;
     }
     __syncthreads();
@@ -327,7 +327,7 @@ __global__ void inkling2_router_tc_topk8_fused_v10_kernel(
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int e = i * 32 + lane;
-            const float sig = 1.0f / (1.0f + exp2f(lp[e] * NEG_LOG2E));
+            const float sig = 1.0f / (1.0f + exp2f(__ldcg(lp + e) * NEG_LOG2E));
             s[i] = sig;
             sb[i] = sig + __ldg(bias + e);
             idx[i] = e;

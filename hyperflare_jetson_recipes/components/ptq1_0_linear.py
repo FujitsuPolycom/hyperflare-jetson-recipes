@@ -19,7 +19,7 @@ def _ptq1_ext():
     return load_cpp_extension(
         name="hyperflare_ptq1_0_cuda",
         sources=[str(src)],
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
+        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++20"],
         verbose=False,
     )
 
