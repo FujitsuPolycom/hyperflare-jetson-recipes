@@ -32,6 +32,7 @@ from hyperflare_jetson_recipes.components.pq2_q8_linear import (
     op_fused_dflash_block_attn_merge_bf16,
     op_fused_dflash_qkv_norm_rope_bf16,
     op_q4_0_folded_head_add_softcap_fp32,
+    op_q4_0_folded_head_top64_fp32,
     q4_0_embedding,
 )
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
@@ -421,9 +422,9 @@ class PreparedDSparkRound:
         )
 
         V = cfg.valid_vocabulary
-        # Chunk w>=8 target-distribution scoring to width=1 so scores+softmax fit in PyTorch's small pool
+        # Chunk w>=6 target-distribution scoring to width=1 so scores+softmax fit in PyTorch's small pool
         # instead of triggering an extra 20 MiB large-pool slab in the shared CUDA graph capture pool.
-        target_chunk_width = 1 if width >= 8 else width
+        target_chunk_width = 1 if width >= 6 else width
         self.sampling_layouts = {
             "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, V, chunk_width=target_chunk_width),
             "verify": PreparedStochasticVerification.scratch_layout(batch, width, V, inplace_probs=True),
@@ -447,6 +448,7 @@ class PreparedDSparkRound:
         self.target_dist.prepare()
 
         self.proposals: tuple[PreparedDraftDistribution, ...] = ()
+        self._use_top64_shortlist = (width > 1 and dc.markov_rank == 256)
         if width > 1:
             prop_scratch = {
                 name: torch.empty(shape, dtype=dtype, device=device)
@@ -456,6 +458,16 @@ class PreparedDSparkRound:
             seed_ex = torch.zeros((batch,), dtype=torch.int64, device=device)
             off_ex = torch.zeros((batch,), dtype=torch.int64, device=device)
             samp_ex = torch.zeros((batch,), dtype=torch.int64, device=device)
+            shortlist_scores_ex = (
+                torch.zeros((batch, 64), dtype=torch.float32, device=device)
+                if self._use_top64_shortlist
+                else None
+            )
+            shortlist_ids_ex = (
+                torch.arange(64, dtype=torch.int64, device=device).unsqueeze(0).expand(batch, 64).contiguous()
+                if self._use_top64_shortlist
+                else None
+            )
             self.proposals = tuple(
                 PreparedDraftDistribution(
                     draft_logits_ex,
@@ -470,6 +482,8 @@ class PreparedDSparkRound:
                 for i in range(width - 1)
             )
             for prop in self.proposals:
+                if self._use_top64_shortlist:
+                    prop.bind_shortlist_scores(shortlist_scores_ex, shortlist_ids_ex)
                 prop.prepare()
 
         probs_ex = torch.zeros((batch, width - 1, V), dtype=torch.float32, device=device)
@@ -601,6 +615,12 @@ class PreparedDSparkRound:
                 fp32_out=True,
             ).view(b, w - 1, -1)
             step_logits = torch.empty((b, 1, V), dtype=torch.float32, device=device)
+            if self._use_top64_shortlist:
+                top64_scratch = torch.empty((b, 2050), dtype=torch.int32, device=device)
+                top64_cand_keys = torch.empty((b, 2048), dtype=torch.int64, device=device)
+                top64_cand_vals = torch.empty((b, 2048), dtype=torch.float32, device=device)
+                shortlist_scores = torch.empty((b, 64), dtype=torch.float32, device=device)
+                shortlist_ids = torch.empty((b, 64), dtype=torch.int64, device=device)
             for i, proposal in enumerate(self.proposals):
                 fixed = fixed_all[:, i].contiguous()
                 emb = q4_0_embedding(
@@ -612,39 +632,66 @@ class PreparedDSparkRound:
                 latent = torch.empty_like(rnn_state)
                 op_dspark_recurrent_gate(dyn, fixed, rnn_state, new_state, latent)
                 rnn_state = new_state
-                if dc.markov_rank == 256:
-                    op_q4_0_folded_head_add_softcap_fp32(
+                if b == 1:
+                    prop_scratch["probabilities"] = probabilities[:, i : i + 1]
+                if self._use_top64_shortlist:
+                    op_q4_0_folded_head_top64_fp32(
                         rec.folded_head.qs,
                         rec.folded_head.scales,
                         latent,
                         rec.folded_bias,
                         base_logits[:, i].contiguous(),
                         step_logits.view(b, V),
+                        top64_scratch,
+                        top64_cand_keys,
+                        top64_cand_vals,
+                        shortlist_scores,
+                        shortlist_ids,
                         float(softcap),
+                    )
+                    prop_probs = proposal.run(
+                        prop_scratch,
+                        shortlist_scores=shortlist_scores,
+                        shortlist_ids=shortlist_ids,
+                        candidates=drafts,
+                        seed=seed,
+                        offset=base_offset + 4 * i,
+                        sampled=sampled,
                     )
                 else:
-                    corr = self.draft.folded_head(latent)
-                    op_add_softcap_fp32(
-                        base_logits[:, i].contiguous(),
-                        corr.contiguous(),
-                        step_logits.view(b, V),
-                        float(softcap),
+                    if dc.markov_rank == 256:
+                        op_q4_0_folded_head_add_softcap_fp32(
+                            rec.folded_head.qs,
+                            rec.folded_head.scales,
+                            latent,
+                            rec.folded_bias,
+                            base_logits[:, i].contiguous(),
+                            step_logits.view(b, V),
+                            float(softcap),
+                        )
+                    else:
+                        corr = self.draft.folded_head(latent)
+                        op_add_softcap_fp32(
+                            base_logits[:, i].contiguous(),
+                            corr.contiguous(),
+                            step_logits.view(b, V),
+                            float(softcap),
+                        )
+                    prop_probs = proposal.run(
+                        prop_scratch,
+                        step_logits,
+                        candidates=drafts,
+                        seed=seed,
+                        offset=base_offset + 4 * i,
+                        sampled=sampled,
                     )
-                if b == 1:
-                    prop_scratch["probabilities"] = probabilities[:, i : i + 1]
-                prop_probs = proposal.run(
-                    prop_scratch,
-                    step_logits,
-                    candidates=drafts,
-                    seed=seed,
-                    offset=base_offset + 4 * i,
-                    sampled=sampled,
-                )
                 drafts[:, i].copy_(sampled)
                 if b > 1:
                     probabilities[:, i].copy_(prop_probs[:, 0])
                 valid_draft[:, i].copy_(prop_scratch["valid"][:, 0] & active & (i < limits - 1))
                 markov_token = sampled.clone()
+            if self._use_top64_shortlist:
+                del top64_scratch, top64_cand_keys, top64_cand_vals, shortlist_scores, shortlist_ids
             del step_logits, prop_scratch, base_logits, pos_hidden, rnn_ctx, rnn_state, fixed_all, rnn_ctx_rep
 
             match = active[None, :] & (slots[None, :] == slot_ids[:, None])
