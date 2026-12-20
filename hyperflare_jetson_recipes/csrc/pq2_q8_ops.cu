@@ -4595,6 +4595,13 @@ static inline void launch_q4_hmma_v35_prod(
                 std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
         return;
     }
+    // The 6144-column projection fits 32 full tiles with the same eight warps.
+    if (M == 768 && N == 6144 && K == 2304) {
+        run_cfg(std::integral_constant<int, 128>{}, std::integral_constant<int, 192>{},
+                std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{},
+                std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        return;
+    }
     // v7 Zero-Waste Winner: unified 128x128 1x8w st2 mb2 GROUP_M=2 (128 regs, 0 spills, 8.6-8.95 TF across wk/wv/wo_ud/wq_gate!)
     run_cfg(std::integral_constant<int, 128>{}, std::integral_constant<int, 128>{},
             std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{},

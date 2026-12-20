@@ -3459,7 +3459,13 @@ void inkling2_attn_prefill_k4v8(
         constexpr int Q_ROWS = W * 16;
         dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
         constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK>);
+        using inkling2_sm87::AttentionKV;
         auto kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 1>;
+        if (ring_len == 0 && window_size == 0) {
+            kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 1, AttentionKV::Paged>;
+        } else if (ring_len >= BK && window_size > 0) {
+            kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 1, AttentionKV::Ring>;
+        }
         inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
         kern<<<grid, W * 32, SMEM, stream>>>(
             qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,
@@ -3472,7 +3478,13 @@ void inkling2_attn_prefill_k4v8(
         constexpr int Q_ROWS = W * 16;
         dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
         constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK>);
+        using inkling2_sm87::AttentionKV;
         auto kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 2>;
+        if (ring_len == 0 && window_size == 0) {
+            kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 2, AttentionKV::Paged>;
+        } else if (ring_len >= BK && window_size > 0) {
+            kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 2, AttentionKV::Ring>;
+        }
         inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
         kern<<<grid, W * 32, SMEM, stream>>>(
             qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,

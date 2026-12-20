@@ -809,7 +809,9 @@ struct PrefillV35SmemLayout {
     } raw[2];
 };
 
-template <int G, int WARPS, int BK, int MIN_BLOCKS>
+enum class AttentionKV { Generic, Paged, Ring };
+
+template <int G, int WARPS, int BK, int MIN_BLOCKS, AttentionKV Layout = AttentionKV::Generic>
 __launch_bounds__(WARPS * 32, MIN_BLOCKS)
 __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     const __nv_bfloat16 * __restrict__ q_in,      // [T, H_q, 128]
@@ -873,7 +875,10 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     const int cta_pos_span = ql_max_cta - ql_min_cta;
     const int pos_q_min_cta_init = pos_q_max_cta - cta_pos_span;
 
-    const int k_start = (window_size > 0) ? max(0, pos_q_min_cta_init - window_size + 1) : 0;
+    constexpr bool generic = Layout == AttentionKV::Generic;
+    const bool ring = Layout == AttentionKV::Ring || (generic && ring_len > 0);
+    const bool windowed = Layout == AttentionKV::Ring || (generic && window_size > 0);
+    const int k_start = windowed ? max(0, pos_q_min_cta_init - window_size + 1) : 0;
     const int k_end = pos_q_max_cta + 1;
 
     const int r0_init = r_tile_base + warp * 16 + (lane >> 2);
@@ -883,6 +888,9 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     const bool v0 = (r0_init < total_q_rows);
     const bool v1 = (r1_init < total_q_rows);
 
+    // Exchange the two 16-byte halves every four rows so an eight-row
+    // relative-position fragment reads all 32 shared-memory banks.
+    constexpr int row_xor = generic ? 0 : 4;
     // Load sm_q & sm_rel cooperatively
     {
         const int sub = lane >> 4;
@@ -909,7 +917,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             const int gg = gr - ql * G;
             rv = __ldg(reinterpret_cast<const uint4 *>(rel_in + ((int64_t)(q_base_init + ql) * H_q + (kh * G + gg)) * REL_RANK) + half_c);
         }
-        sm.sm_rel[lr][half_c] = rv;
+        sm.sm_rel[lr][half_c ^ ((lr & row_xor) >> 2)] = rv;
     }
 
     const int r_warp_last = min(total_q_rows - 1, r_tile_base + warp * 16 + 15);
@@ -932,18 +940,32 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     for (int nb = 0; nb < 16; ++nb) o_acc[nb] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     constexpr int N_HW = WARPS * 2;
-    int inner_kb = (ring_len > 0 && k_start < k_end) ? (k_start % ring_len) : 0;
+    int inner_kb = (ring && k_start < k_end) ? (k_start % ring_len) : 0;
+    auto advance = [&](int inner) {
+        if (!ring) return 0;
+        inner += BK;
+        if constexpr (Layout == AttentionKV::Ring) {
+            // The launcher checks ring_len >= BK.
+            if (inner >= ring_len) inner -= ring_len;
+        } else {
+            while (inner >= ring_len) inner -= ring_len;
+        }
+        return inner;
+    };
 
     auto issue_kv_2s = [&](int kb_t, int inner_t, int st) {
         const int b_cur = (int)blockIdx.z;
         const int32_t * pt = page_table + (int64_t)b_cur * max_pages;
-        const bool same_page = (ring_len == 0) && (((kb_t & (PAGE_TOKENS - 1)) + BK) <= PAGE_TOKENS);
-        const int64_t uni_outer = (ring_len > 0) ? (int64_t)state_rows[b_cur] : (same_page ? (int64_t)__ldg(pt + (kb_t >> 7)) : 0);
+        // Unwindowed paged attention starts at zero, so no tile crosses a page.
+        static_assert(PAGE_TOKENS % BK == 0);
+        const bool same_page = Layout == AttentionKV::Paged ||
+            (generic && ring_len == 0 && (kb_t & (PAGE_TOKENS - 1)) + BK <= PAGE_TOKENS);
+        const int64_t uni_outer = ring ? (int64_t)state_rows[b_cur] : (same_page ? (int64_t)__ldg(pt + (kb_t >> 7)) : 0);
         const int pg_inner0 = kb_t & (PAGE_TOKENS - 1);
         auto & rs = sm.raw[st];
         auto slot_offset = [&](int ki, int & ip_out, int64_t & outer_out) {
             const int p = kb_t + ki;
-            if (ring_len > 0) { outer_out = uni_outer; ip_out = inner_t + ki; if (ip_out >= ring_len) ip_out -= ring_len; }
+            if (ring) { outer_out = uni_outer; ip_out = inner_t + ki; if (ip_out >= ring_len) ip_out -= ring_len; }
             else if (same_page) { outer_out = uni_outer; ip_out = pg_inner0 + ki; }
             else { outer_out = (int64_t)__ldg(pt + (p >> 7)); ip_out = p & (PAGE_TOKENS - 1); }
         };
@@ -994,12 +1016,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         const int half_warp = threadIdx.x >> 4;
 
         if (kb + BK < k_end) {
-            int inner_next = inner_kb;
-            if (ring_len > 0) {
-                inner_next += BK;
-                while (inner_next >= ring_len) inner_next -= ring_len;
-            }
-            issue_kv_2s(kb + BK, inner_next, stage ^ 1);
+            issue_kv_2s(kb + BK, advance(inner_kb), stage ^ 1);
         }
         const auto & rs = sm.raw[stage];
 #pragma unroll 1
@@ -1023,7 +1040,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 const int u = idx >> 1;
                 const int half_c = idx & 1;
                 const int d = d_hi_cta - u;
-                sm.sm_rpb[u][half_c] = (d >= 0 && d < rel_extent)
+                sm.sm_rpb[u][half_c ^ ((u & row_xor) >> 2)] = (d >= 0 && d < rel_extent)
                     ? __ldg(reinterpret_cast<const uint4 *>(rpb_rows + (int64_t)d * REL_RANK) + half_c)
                     : make_uint4(0, 0, 0, 0);
             }
@@ -1071,10 +1088,11 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         if (tile_has_rpb) {
             const __nv_bfloat16 * rp0_sm = reinterpret_cast<const __nv_bfloat16 *>(&sm.sm_rel[warp * 16 + gid][0]);
             const __nv_bfloat16 * rp1_sm = reinterpret_cast<const __nv_bfloat16 *>(&sm.sm_rel[warp * 16 + 8 + gid][0]);
-            const uint32_t ra0 = *reinterpret_cast<const uint32_t *>(rp0_sm + 2 * tid);
-            const uint32_t ra1 = *reinterpret_cast<const uint32_t *>(rp1_sm + 2 * tid);
-            const uint32_t ra2 = *reinterpret_cast<const uint32_t *>(rp0_sm + 8 + 2 * tid);
-            const uint32_t ra3 = *reinterpret_cast<const uint32_t *>(rp1_sm + 8 + 2 * tid);
+            const int rel_tid = tid ^ (gid & row_xor);
+            const uint32_t ra0 = *reinterpret_cast<const uint32_t *>(rp0_sm + 2 * rel_tid);
+            const uint32_t ra1 = *reinterpret_cast<const uint32_t *>(rp1_sm + 2 * rel_tid);
+            const uint32_t ra2 = *reinterpret_cast<const uint32_t *>(rp0_sm + 2 * (rel_tid ^ 4));
+            const uint32_t ra3 = *reinterpret_cast<const uint32_t *>(rp1_sm + 2 * (rel_tid ^ 4));
 
             const int s_r0 = static_cast<int>(sr_packed & 0xFu);
             const int s_r1 = static_cast<int>((sr_packed >> 4) & 0xFu);
@@ -1094,8 +1112,9 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             for (int t = 0; t < NT + 1; ++t) {
                 const int rpb_r = warp_rpb_off + 8 * t + gid;
                 const __nv_bfloat16 * rowp = reinterpret_cast<const __nv_bfloat16 *>(&sm.sm_rpb[rpb_r][0]);
-                const uint32_t rb0 = *reinterpret_cast<const uint32_t *>(rowp + 2 * tid);
-                const uint32_t rb1 = *reinterpret_cast<const uint32_t *>(rowp + 8 + 2 * tid);
+                const int rpb_tid = tid ^ (rpb_r & row_xor);
+                const uint32_t rb0 = *reinterpret_cast<const uint32_t *>(rowp + 2 * rpb_tid);
+                const uint32_t rb1 = *reinterpret_cast<const uint32_t *>(rowp + 2 * (rpb_tid ^ 4));
                 float r0_v, r1_v, r2_v, r3_v;
                 mma_m16n8k16_bf16(r0_v, r1_v, r2_v, r3_v, ra0, ra1, ra2, ra3, rb0, rb1, 0.0f, 0.0f, 0.0f, 0.0f);
                 const float e0_v = __shfl_sync(0xFFFFFFFFu, odd0 ? r1_v : r0_v, shfl0_e);
@@ -1120,7 +1139,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         const bool tile_full_valid =
             (pos_q_min_cur >= kb + BK - 1) &&
             (kb + BK <= k_end) &&
-            (window_size == 0 || (pos_q_max_cta - kb) < window_size);
+            (!windowed || (pos_q_max_cta - kb) < window_size);
         if (!tile_full_valid) {
             const int pos_start_cur = starts[(int)blockIdx.z];
             const int r0_m = blockIdx.x * Q_ROWS + warp * 16 + gid;
@@ -1132,10 +1151,10 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 const int po = pe + 1;
                 const int de0 = pq0 - pe, do0 = pq0 - po;
                 const int de1 = pq1 - pe, do1 = pq1 - po;
-                if (!lv0 || pe >= k_end || de0 < 0 || (window_size > 0 && de0 >= window_size)) s0[j] = -1e30f;
-                if (!lv0 || po >= k_end || do0 < 0 || (window_size > 0 && do0 >= window_size)) s1[j] = -1e30f;
-                if (!lv1 || pe >= k_end || de1 < 0 || (window_size > 0 && de1 >= window_size)) s2[j] = -1e30f;
-                if (!lv1 || po >= k_end || do1 < 0 || (window_size > 0 && do1 >= window_size)) s3[j] = -1e30f;
+                if (!lv0 || pe >= k_end || de0 < 0 || (windowed && de0 >= window_size)) s0[j] = -1e30f;
+                if (!lv0 || po >= k_end || do0 < 0 || (windowed && do0 >= window_size)) s1[j] = -1e30f;
+                if (!lv1 || pe >= k_end || de1 < 0 || (windowed && de1 >= window_size)) s2[j] = -1e30f;
+                if (!lv1 || po >= k_end || do1 < 0 || (windowed && do1 >= window_size)) s3[j] = -1e30f;
             }
         } else {
             if (!lv0) {
@@ -1227,10 +1246,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             pa3[ksub] = pack_f16x2_rn(s2[ksub * 2 + 1], s3[ksub * 2 + 1]);
         }
 
-        if (ring_len > 0) {
-            inner_kb += BK;
-            while (inner_kb >= ring_len) inner_kb -= ring_len;
-        }
+        inner_kb = advance(inner_kb);
 
 #pragma unroll
         for (int nbp = 0; nbp < 8; ++nbp) {

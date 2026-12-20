@@ -5114,7 +5114,7 @@ __device__ __forceinline__ void stage_w13_nwt_async(
 }
 
 // 4-warp 2-pass BN=128+128 Fused W13 + SwiGLU + FWHT-128 + Q8_128 (BM in {32, 64}, 0 spills, 2 CTAs/SM!)
-template <int BM, int MIN_BLKS>
+template <int BM, int MIN_BLKS, int StaticBpr = 0>
 __launch_bounds__(128, MIN_BLKS)
 __global__ void b4b10_v6_w13_2pass_fused_kernel(
     const uint8_t * __restrict__ w13_q26, const uint32_t * __restrict__ w13_scales,
@@ -5122,10 +5122,11 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
     const int32_t * __restrict__ tile_expert, const int32_t * __restrict__ tile_start,
     const int32_t * __restrict__ tile_len, const float * __restrict__ signs_down,
     uint8_t * __restrict__ q8_inter,
-    const int bpr, const int num_y_rows, const int K_top, const int N, const int T_total,
+    const int runtime_bpr, const int num_y_rows, const int K_top, const int N, const int T_total,
     const float gate_cap, const float up_cap,
     const int32_t * __restrict__ d_active_m = nullptr
 ) {
+    const int bpr = StaticBpr ? StaticBpr : runtime_bpr;
     if constexpr (BM > 16) {
         if (d_active_m != nullptr && d_active_m[0] <= (BM >> 1)) return;
     }
@@ -5207,20 +5208,16 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
                 const int c_hi = base_col + ((sub_off + gid + 8) >> 1);
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    const float u0 = __shfl_xor_sync(0xFFFFFFFFu, acc[nt][0], 4);
-                    const float u1 = __shfl_xor_sync(0xFFFFFFFFu, acc[nt][1], 4);
-                    const float u2 = __shfl_xor_sync(0xFFFFFFFFu, acc[nt][2], 4);
-                    const float u3 = __shfl_xor_sync(0xFFFFFFFFu, acc[nt][3], 4);
-                    if ((gid & 1) == 0) {
-                        const int r0 = nt * 8 + 2 * tid, r1 = r0 + 1;
-                        if (r0 < len) {
-                            dst_sm[r0][c_lo] = __float2bfloat16(eval_swiglu(acc[nt][0], u0, gate_cap, up_cap));
-                            dst_sm[r0][c_hi] = __float2bfloat16(eval_swiglu(acc[nt][2], u2, gate_cap, up_cap));
-                        }
-                        if (r1 < len) {
-                            dst_sm[r1][c_lo] = __float2bfloat16(eval_swiglu(acc[nt][1], u1, gate_cap, up_cap));
-                            dst_sm[r1][c_hi] = __float2bfloat16(eval_swiglu(acc[nt][3], u3, gate_cap, up_cap));
-                        }
+                    // The gate lane computes the even row and the up lane the odd row.
+                    // Exchange just the partner's missing operand before masking the tail.
+                    const int r = nt * 8 + 2 * tid + is_up;
+                    const float lo = __shfl_xor_sync(0xFFFFFFFFu, is_up ? acc[nt][0] : acc[nt][1], 4);
+                    const float hi = __shfl_xor_sync(0xFFFFFFFFu, is_up ? acc[nt][2] : acc[nt][3], 4);
+                    if (r < len) {
+                        dst_sm[r][c_lo] = __float2bfloat16(eval_swiglu(
+                            is_up ? lo : acc[nt][0], is_up ? acc[nt][1] : lo, gate_cap, up_cap));
+                        dst_sm[r][c_hi] = __float2bfloat16(eval_swiglu(
+                            is_up ? hi : acc[nt][2], is_up ? acc[nt][3] : hi, gate_cap, up_cap));
                     }
                 }
             };
@@ -5375,8 +5372,9 @@ __global__ void b4b10_v6_w13_8w_fused_kernel(
     }
 }
 
-// 4-warp BN=128 Dual-Slab W2 (BM in {32, 64}, ACT_NT=6 fast-path for BM=64, 0 spills, 2 CTAs/SM!)
-template <int BM>
+// The fused path requires N divisible by 128 and launches exactly N / 128 blocks.
+// Both 64-column slabs are live, even in the last block.
+template <int BM, int StaticBpr = 0, int StaticTopK = 0>
 __launch_bounds__(128, 2)
 __global__ void b4b10_v6_slab_w2_bn128_kernel(
     const uint8_t * __restrict__ w2_q26, const uint32_t * __restrict__ w2_scales,
@@ -5384,10 +5382,12 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
     const int32_t * __restrict__ tile_expert, const int32_t * __restrict__ tile_start,
     const int32_t * __restrict__ tile_len, const float * __restrict__ topk_weights,
     float * __restrict__ out_fp32,
-    const int bpr, const int num_y_rows, const int K_top, const int N,
+    const int runtime_bpr, const int num_y_rows, const int runtime_top_k, const int N,
     const int32_t * __restrict__ d_active_m = nullptr
 ) {
     if (d_active_m != nullptr && d_active_m[0] <= (BM >> 1)) return;
+    const int bpr = StaticBpr ? StaticBpr : runtime_bpr;
+    const int K_top = StaticTopK ? StaticTopK : runtime_top_k;
     constexpr int THREADS = 128, NT = BM / 8;
     const int row_blk = blockIdx.x, tile_idx = blockIdx.y;
     const int e = tile_expert[tile_idx];
@@ -5395,8 +5395,6 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
     const int len = tile_len[tile_idx];
     if (len <= 0) return;
     const int num_wtiles = N >> 6, rb0 = row_blk * 2;
-    if (rb0 >= num_wtiles) return;
-    const int rb_cnt = (rb0 + 1 < num_wtiles) ? 2 : 1;
 
     extern __shared__ __align__(16) uint8_t smem_raw[];
     const size_t q26_slab_b = (size_t)bpr * (B4_CHUNK_U4 * 16);
@@ -5422,17 +5420,17 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
     const int64_t chunk0 = ((int64_t)e * num_wtiles + rb0) * bpr;
     const int n_q26_u4 = bpr * B4_CHUNK_U4;
     const uint4 * g0 = reinterpret_cast<const uint4 *>(w2_q26 + chunk0 * (B4_CHUNK_U4 * 16));
-    const uint4 * g1 = reinterpret_cast<const uint4 *>(w2_q26 + (chunk0 + (rb_cnt > 1 ? bpr : 0)) * (B4_CHUNK_U4 * 16));
+    const uint4 * g1 = g0 + n_q26_u4;
     for (int i = th; i < n_q26_u4; i += THREADS) {
         cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_0) + i, g0 + i);
-        if (rb_cnt > 1) cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_1) + i, g1 + i);
+        cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_1) + i, g1 + i);
     }
     const int n_sc_u4 = bpr * 8;
     const uint4 * gs0 = reinterpret_cast<const uint4 *>(w2_scales + chunk0 * 32);
-    const uint4 * gs1 = reinterpret_cast<const uint4 *>(w2_scales + (chunk0 + (rb_cnt > 1 ? bpr : 0)) * 32);
+    const uint4 * gs1 = gs0 + n_sc_u4;
     for (int i = th; i < n_sc_u4; i += THREADS) {
         cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_0) + i, gs0 + i);
-        if (rb_cnt > 1) cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_1) + i, gs1 + i);
+        cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_1) + i, gs1 + i);
     }
 
     const uint4 * y_tc_base = reinterpret_cast<const uint4 *>(q8_tc);
@@ -5475,7 +5473,7 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
             const size_t s_off = (size_t)kb * 32;
             do_1blk_2n<ACT_NT, 0>(
                 sm_q26_0 + q_off, sm_sc_0 + s_off, clane_lo, clane_hi,
-                (rb_cnt > 1 ? sm_q26_1 : sm_q26_0) + q_off, (rb_cnt > 1 ? sm_sc_1 : sm_sc_0) + s_off, clane_lo, clane_hi,
+                sm_q26_1 + q_off, sm_sc_1 + s_off, clane_lo, clane_hi,
                 sm_b[st], sm_db[st], is_up, gid, tid, a0, a1);
             if (kb + 1 < bpr) { cp_async_wait<0>(); __syncthreads(); }
         }
@@ -5496,18 +5494,18 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
             const int slot1 = (col1 < len) ? sm_slots[col1] : -1;
             if (slot0 >= 0) {
                 const int tok0 = slot0 / K_top; const float w0 = sm_wts[col0];
-                if (out_lo < N) atomicAdd(&out_fp32[(int64_t)tok0 * N + out_lo], w0 * acc[nt][0]);
-                if (out_hi < N) atomicAdd(&out_fp32[(int64_t)tok0 * N + out_hi], w0 * acc[nt][2]);
+                atomicAdd(&out_fp32[(int64_t)tok0 * N + out_lo], w0 * acc[nt][0]);
+                atomicAdd(&out_fp32[(int64_t)tok0 * N + out_hi], w0 * acc[nt][2]);
             }
             if (slot1 >= 0) {
                 const int tok1 = slot1 / K_top; const float w1 = sm_wts[col1];
-                if (out_lo < N) atomicAdd(&out_fp32[(int64_t)tok1 * N + out_lo], w1 * acc[nt][1]);
-                if (out_hi < N) atomicAdd(&out_fp32[(int64_t)tok1 * N + out_hi], w1 * acc[nt][3]);
+                atomicAdd(&out_fp32[(int64_t)tok1 * N + out_lo], w1 * acc[nt][1]);
+                atomicAdd(&out_fp32[(int64_t)tok1 * N + out_hi], w1 * acc[nt][3]);
             }
         }
     };
     emit(acc0, rb0);
-    if (rb_cnt > 1) emit(acc1, rb0 + 1);
+    emit(acc1, rb0 + 1);
 }
 
 // 4-warp Double-Buffered W2 t16 (8,064 B static SMEM, 83 regs, 0 spills, 4 CTAs/SM, ACT_NT=1 for len<=8 -> -7.1ms!)
@@ -5618,10 +5616,13 @@ static inline void ensure_v6_moe_max_shared() {
         }
     };
     cfg((const void *)b4b10_v6_w13_2pass_fused_kernel<64, 2>);
+    cfg((const void *)b4b10_v6_w13_2pass_fused_kernel<64, 2, 18>);
     cfg((const void *)b4b10_v6_w13_2pass_fused_kernel<32, 2>);
     cfg((const void *)b4b10_v6_w13_8w_fused_kernel<16, 2>);
     cfg((const void *)b4b10_v6_slab_w2_bn128_kernel<64>, 40960);
     cfg((const void *)b4b10_v6_slab_w2_bn128_kernel<32>, 40960);
+    cfg((const void *)b4b10_v6_slab_w2_bn128_kernel<64, 9, 8>, 40960);
+    cfg((const void *)b4b10_v6_slab_w2_bn128_kernel<32, 9, 8>, 40960);
     done = true;
 }
 
@@ -5884,7 +5885,9 @@ void moe_ptq1_0_b4b10_prefill_v35_bf16(
     if (use_v6_fused) {
         // v6.5 Fused BN=256 W13 (2-pass 4w 2 CTAs/SM + ACT_NT=6 for t64/t32; 8w 2 CTAs/SM for t16; 0 spills, bit-exact!)
         v6_moe::ensure_v6_moe_max_shared();
-        v6_moe::b4b10_v6_w13_2pass_fused_kernel<64, 2><<<dim3((unsigned)bpr_I, (unsigned)max_t64), 128, 0, stream>>>(
+        auto w13_64 = bpr_H == 18 ? v6_moe::b4b10_v6_w13_2pass_fused_kernel<64, 2, 18>
+                                  : v6_moe::b4b10_v6_w13_2pass_fused_kernel<64, 2>;
+        w13_64<<<dim3((unsigned)bpr_I, (unsigned)max_t64), 128, 0, stream>>>(
             w13_q, w13_s, q8_in_ptr, s_slots, t64_e, t64_s, t64_l, signs_down, q8_inter_ptr, bpr_H, M, K_top, I, T, (float)gate_softcap, (float)up_softcap, am);
         v6_moe::b4b10_v6_w13_2pass_fused_kernel<32, 2><<<dim3((unsigned)bpr_I, (unsigned)max_t32), 128, 0, stream>>>(
             w13_q, w13_s, q8_in_ptr, s_slots, t32_e, t32_s, t32_l, signs_down, q8_inter_ptr, bpr_H, M, K_top, I, T, (float)gate_softcap, (float)up_softcap, am);
@@ -5909,10 +5912,15 @@ void moe_ptq1_0_b4b10_prefill_v35_bf16(
     moe_zero_fp32_kernel<<<grid_vec, 256, 0, stream>>>(accum_ptr, n_elems, am, H);
     if (use_t64 && max_t64 > 0) {
         if (use_v6_fused) {
-            const unsigned grid2_128 = (unsigned)((H + 127) / 128);
-            v6_moe::b4b10_v6_slab_w2_bn128_kernel<64><<<dim3(grid2_128, (unsigned)max_t64), 128, 2 * smem2, stream>>>(
+            const unsigned grid2_128 = (unsigned)(H / 128);
+            const bool fixed = bpr_I == 9 && K_top == 8;
+            auto w2_64 = fixed ? v6_moe::b4b10_v6_slab_w2_bn128_kernel<64, 9, 8>
+                               : v6_moe::b4b10_v6_slab_w2_bn128_kernel<64>;
+            auto w2_32 = fixed ? v6_moe::b4b10_v6_slab_w2_bn128_kernel<32, 9, 8>
+                               : v6_moe::b4b10_v6_slab_w2_bn128_kernel<32>;
+            w2_64<<<dim3(grid2_128, (unsigned)max_t64), 128, 2 * smem2, stream>>>(
                 w2_q, w2_s, q8_inter_ptr, s_slots, t64_e, t64_s, t64_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H, am);
-            v6_moe::b4b10_v6_slab_w2_bn128_kernel<32><<<dim3(grid2_128, (unsigned)max_t32), 128, 2 * smem2, stream>>>(
+            w2_32<<<dim3(grid2_128, (unsigned)max_t32), 128, 2 * smem2, stream>>>(
                 w2_q, w2_s, q8_inter_ptr, s_slots, t32_e, t32_s, t32_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H, am);
         } else {
             v34_b4b10::b4b10_slab_w2_bulk_kernel<64, 64, 2, 2><<<dim3(grid2_x, (unsigned)max_t64), 128, smem2, stream>>>(
