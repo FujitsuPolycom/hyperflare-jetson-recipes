@@ -959,7 +959,7 @@ __device__ __forceinline__ void write_o_reg_gmem(
 }  // namespace detail
 
 template <bool SAME_KV_STRIDES, typename KTraits, typename Params>
-__global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVCacheKernel(
+__global__ __launch_bounds__(KTraits::NUM_THREADS, (KTraits::NUM_THREADS <= 128) ? 2 : 1) void BatchPrefillWithPagedKVCacheKernel(
     const __grid_constant__ Params params) {
   using DTypeQ = typename Params::DTypeQ;
   using DTypeK = typename Params::DTypeK;
@@ -1248,7 +1248,7 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVC
 }
 
 template <typename KTraits, typename Params>
-__global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKVCacheKernel(
+__global__ __launch_bounds__(KTraits::NUM_THREADS, (KTraits::NUM_THREADS <= 128) ? 2 : 1) void BatchPrefillWithRaggedKVCacheKernel(
     const __grid_constant__ Params params) {
   using DTypeQ = typename Params::DTypeQ;
   using DTypeKV = typename Params::DTypeK;
@@ -1524,19 +1524,29 @@ cudaError_t launch_paged_fa2(Params params, typename Params::DTypeO* tmp_v, floa
   const int num_ctas_per_sm =
       (max_smem_per_sm >= static_cast<int>(2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV))) ? 2 : 1;
   const int max_smem_per_tb = std::min(max_smem_per_sm / num_ctas_per_sm, max_smem_per_block_optin);
-  const uint32_t max_mma_kv_reg = 8u / NUM_MMA_Q;
+  constexpr uint32_t kMaxMmaKVReg = 8u / NUM_MMA_Q;
+  const uint32_t max_mma_kv_reg = kMaxMmaKVReg;
   const int max_mma_kv_smem = (max_smem_per_tb - static_cast<int>(kFixedSmem)) /
                               static_cast<int>(kKVSmemPerMmaKV);
   if (max_mma_kv_smem < 1) return cudaErrorInvalidConfiguration;
   const uint32_t max_mma_kv = std::min(static_cast<uint32_t>(max_mma_kv_smem), max_mma_kv_reg);
+  constexpr uint32_t kMaxMmaKVArch =
+      (HEAD_DIM == 256u) ? ((CTA_TILE_Q == 16u) ? 1u : 2u)
+      : (HEAD_DIM == 128u) ? ((CTA_TILE_Q == 64u) ? 4u : 2u)
+      : (CTA_TILE_Q == 16u) ? 4u
+      : 8u;
+  constexpr uint32_t kMaxMmaKV = (kMaxMmaKVArch < kMaxMmaKVReg) ? kMaxMmaKVArch : kMaxMmaKVReg;
 
-  constexpr bool kValid8 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 8u,
+  constexpr bool kValid8 = (kMaxMmaKV >= 8u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 8u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid4 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 4u,
+  constexpr bool kValid4 = (kMaxMmaKV >= 4u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 4u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid2 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 2u,
+  constexpr bool kValid2 = (kMaxMmaKV >= 2u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 2u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
   constexpr bool kValid1 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 1u,
@@ -1647,19 +1657,29 @@ cudaError_t launch_ragged_fa2(Params params, typename Params::DTypeO* tmp_v, flo
   const int num_ctas_per_sm =
       (max_smem_per_sm >= static_cast<int>(2 * (kFixedSmem + kKVSmemPerMmaKV))) ? 2 : 1;
   const int max_smem_per_tb = std::min(max_smem_per_sm / num_ctas_per_sm, max_smem_per_block_optin);
-  const uint32_t max_mma_kv_reg = 8u / NUM_MMA_Q;
+  constexpr uint32_t kMaxMmaKVReg = 8u / NUM_MMA_Q;
+  const uint32_t max_mma_kv_reg = kMaxMmaKVReg;
   const int max_mma_kv_smem = (max_smem_per_tb - static_cast<int>(kFixedSmem)) /
                               static_cast<int>(kKVSmemPerMmaKV);
   if (max_mma_kv_smem < 1) return cudaErrorInvalidConfiguration;
   const uint32_t max_mma_kv = std::min(static_cast<uint32_t>(max_mma_kv_smem), max_mma_kv_reg);
+  constexpr uint32_t kMaxMmaKVArch =
+      (HEAD_DIM == 256u) ? ((CTA_TILE_Q == 16u) ? 1u : 2u)
+      : (HEAD_DIM == 128u) ? ((CTA_TILE_Q == 64u) ? 4u : 2u)
+      : (CTA_TILE_Q == 16u) ? 4u
+      : 8u;
+  constexpr uint32_t kMaxMmaKV = (kMaxMmaKVArch < kMaxMmaKVReg) ? kMaxMmaKVArch : kMaxMmaKVReg;
 
-  constexpr bool kValid8 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 8u, NUM_MMA_D,
+  constexpr bool kValid8 = (kMaxMmaKV >= 8u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 8u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid4 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 4u, NUM_MMA_D,
+  constexpr bool kValid4 = (kMaxMmaKV >= 4u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 4u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid2 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 2u, NUM_MMA_D,
+  constexpr bool kValid2 = (kMaxMmaKV >= 2u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 2u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
   constexpr bool kValid1 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 1u, NUM_MMA_D,

@@ -271,11 +271,183 @@ def op_q4_0_dequant_bf16(qs: torch.Tensor, scales: torch.Tensor, out: torch.Tens
     _pq2_q8_ext().q4_0_dequant_bf16(qs, scales, out)
 
 
+def _cpu_embed_cache_set(tid: int, set_mask: int) -> int:
+    return ((((tid & 0xFFFFFFFF) * 2654435761) & 0xFFFFFFFF) >> 16) & set_mask
+
+
+def _cpu_unpack_q4_0_rows_bf16(qs_u8: torch.Tensor, scales_u8: torch.Tensor, hidden_size: int) -> torch.Tensor:
+    """Bit-exact CPU reference matching SM87 `unpack_q4_half16` (`__floats2bfloat162_rn`)."""
+    nb32 = hidden_size // 32
+    raw = qs_u8.contiguous().view(-1, nb32, 16)
+    lo = (raw & 0x0F).to(torch.float32) - 8.0
+    hi = ((raw >> 4) & 0x0F).to(torch.float32) - 8.0
+    nibbles = torch.cat((lo, hi), dim=-1)
+    d = scales_u8.contiguous().view(torch.float16).view(-1, nb32, 1).to(torch.float32)
+    return (nibbles * d).to(torch.bfloat16).reshape(-1, hidden_size)
+
+
 @torch.library.custom_op("bonsai9b::q4_0_embedding_bf16", mutates_args=("out",))
 def op_q4_0_embedding_bf16(
     qs: torch.Tensor, scales: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, vocab_size: int,
 ) -> None:
+    if ids.device.type == "cpu":
+        k = int(out.size(-1))
+        if k <= 0 or k % 32 != 0:
+            raise RuntimeError(f"Q4_0 hidden_size must be a positive multiple of 32, got {k}")
+        flat_ids = ids.reshape(-1).to(torch.int64)
+        n = int(flat_ids.numel())
+        out_2d = out.view(n, k)
+        if n == 0:
+            return
+        qs_rows = qs.contiguous().view(torch.uint8).view(-1, k // 2)
+        sc_rows = scales.contiguous().view(torch.uint8).view(-1, k // 16)
+        valid = (flat_ids >= 0) & (flat_ids < int(vocab_size))
+        clamped = torch.where(valid, flat_ids, 0)
+        unpacked = _cpu_unpack_q4_0_rows_bf16(qs_rows[clamped], sc_rows[clamped], k)
+        out_2d.copy_(torch.where(valid[:, None], unpacked, torch.zeros_like(unpacked)))
+        return
     _pq2_q8_ext().q4_0_embedding_bf16(qs, scales, ids, out, vocab_size)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_gpu_cache_lookup", mutates_args=("cold_ids", "hit_slots"))
+def op_q4_0_gpu_cache_lookup(
+    ids: torch.Tensor,
+    cache_tags: torch.Tensor,
+    cold_ids: torch.Tensor,
+    hit_slots: torch.Tensor,
+    vocab_size: int,
+    num_sets: int,
+) -> None:
+    if ids.device.type == "cpu":
+        if num_sets <= 0 or (num_sets & (num_sets - 1)) != 0:
+            raise RuntimeError("num_sets must be power of 2")
+        n = int(ids.numel())
+        total_rows = int(cold_ids.numel())
+        if int(hit_slots.numel()) < n or total_rows < n:
+            raise RuntimeError("hit_slots/cold_ids smaller than ids")
+        set_mask = int(num_sets - 1)
+        tags_2d = cache_tags.view(num_sets, 4)
+        flat_ids = ids.reshape(-1).tolist()
+        cold_out = [-1] * total_rows
+        hits_out = [-1] * n
+        for i in range(n):
+            tid = int(flat_ids[i])
+            if tid < 0 or tid >= int(vocab_size):
+                cold_out[i] = -1
+                hits_out[i] = -1
+                continue
+            s = _cpu_embed_cache_set(tid, set_mask)
+            key = tid + 1
+            t0, t1, t2, t3 = (int(v) for v in tags_2d[s].tolist())
+            slot = -1
+            if t0 == key:
+                slot = s * 4 + 0
+            elif t1 == key:
+                slot = s * 4 + 1
+            elif t2 == key:
+                slot = s * 4 + 2
+            elif t3 == key:
+                slot = s * 4 + 3
+            if slot >= 0:
+                hits_out[i] = slot
+                cold_out[i] = -1
+            else:
+                hits_out[i] = -1
+                cold_out[i] = tid
+        cold_ids.copy_(torch.tensor(cold_out, dtype=torch.int64))
+        if n > 0:
+            hit_slots[:n].copy_(torch.tensor(hits_out, dtype=torch.int32))
+        return
+    _pq2_q8_ext().q4_0_gpu_cache_lookup(ids, cache_tags, cold_ids, hit_slots, vocab_size, num_sets)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_hybrid_embed_dequant_bf16", mutates_args=("out",))
+def op_q4_0_hybrid_embed_dequant_bf16(
+    cache_qs: torch.Tensor,
+    cache_scales: torch.Tensor,
+    staged_qs: torch.Tensor,
+    staged_scales: torch.Tensor,
+    hit_slots: torch.Tensor,
+    cold_ids: torch.Tensor,
+    out: torch.Tensor,
+    cache_slots: int,
+) -> None:
+    if out.device.type == "cpu":
+        n = int(hit_slots.numel())
+        k = int(out.size(-1))
+        if k <= 0 or k % 32 != 0:
+            raise RuntimeError(f"Q4_0 hidden_size must be a positive multiple of 32, got {k}")
+        if n == 0:
+            return
+        out_2d = out.view(n, k)
+        c_qs = cache_qs.contiguous().view(torch.uint8).view(cache_slots, k // 2)
+        c_sc = cache_scales.contiguous().view(torch.uint8).view(cache_slots, k // 16)
+        s_qs = staged_qs.contiguous().view(torch.uint8).view(-1, k // 2)
+        s_sc = staged_scales.contiguous().view(torch.uint8).view(-1, k // 16)
+        hs_list = hit_slots.reshape(-1).tolist()
+        cid_list = cold_ids.reshape(-1).tolist()
+        for tok in range(n):
+            slot = int(hs_list[tok])
+            cid = int(cid_list[tok])
+            if 0 <= slot < int(cache_slots):
+                out_2d[tok].copy_(_cpu_unpack_q4_0_rows_bf16(c_qs[slot : slot + 1], c_sc[slot : slot + 1], k)[0])
+            elif cid >= 0:
+                out_2d[tok].copy_(_cpu_unpack_q4_0_rows_bf16(s_qs[tok : tok + 1], s_sc[tok : tok + 1], k)[0])
+            else:
+                out_2d[tok].zero_()
+        return
+    _pq2_q8_ext().q4_0_hybrid_embed_dequant_bf16(
+        cache_qs, cache_scales, staged_qs, staged_scales, hit_slots, cold_ids, out, cache_slots,
+    )
+
+
+@torch.library.custom_op(
+    "bonsai9b::q4_0_gpu_cache_insert",
+    mutates_args=("cache_qs", "cache_scales", "cache_tags", "cache_rr"),
+)
+def op_q4_0_gpu_cache_insert(
+    cold_ids: torch.Tensor,
+    staged_qs: torch.Tensor,
+    staged_scales: torch.Tensor,
+    cache_qs: torch.Tensor,
+    cache_scales: torch.Tensor,
+    cache_tags: torch.Tensor,
+    cache_rr: torch.Tensor,
+    n: int,
+    hidden_size: int,
+    num_sets: int,
+) -> None:
+    if cold_ids.device.type == "cpu":
+        if hidden_size <= 0 or hidden_size % 32 != 0:
+            raise RuntimeError("hidden_size must be a positive multiple of 32")
+        if num_sets <= 0 or (num_sets & (num_sets - 1)) != 0:
+            raise RuntimeError("num_sets must be power of 2")
+        if n <= 0:
+            return
+        set_mask = int(num_sets - 1)
+        cids = [int(v) for v in cold_ids[:n].reshape(-1).tolist()]
+        tags_flat = cache_tags.view(-1)
+        c_qs = cache_qs.view(-1, hidden_size // 2)
+        c_sc = cache_scales.view(-1, hidden_size // 16)
+        s_qs = staged_qs.view(-1, hidden_size // 2)
+        s_sc = staged_scales.view(-1, hidden_size // 16)
+        # Collect unique last-writer index per set (matching CUDA parallel __syncthreads_or semantics).
+        last_tok_for_set: dict[int, tuple[int, int]] = {}
+        for tok, tid in enumerate(cids):
+            if tid >= 0:
+                last_tok_for_set[_cpu_embed_cache_set(tid, set_mask)] = (tok, tid)
+        for my_set, (tok, tid) in last_tok_for_set.items():
+            w = int(cache_rr[my_set].item()) & 3
+            cache_rr[my_set] = (w + 1) & 3
+            slot = my_set * 4 + w
+            tags_flat[slot] = tid + 1
+            c_qs[slot].copy_(s_qs[tok])
+            c_sc[slot].copy_(s_sc[tok])
+        return
+    _pq2_q8_ext().q4_0_gpu_cache_insert(
+        cold_ids, staged_qs, staged_scales, cache_qs, cache_scales, cache_tags, cache_rr,
+        n, hidden_size, num_sets,
+    )
 
 
 @torch.library.custom_op("bonsai9b::fused_dflash_block_attn_merge_bf16", mutates_args=("out",))

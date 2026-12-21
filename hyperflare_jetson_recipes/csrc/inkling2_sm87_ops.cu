@@ -134,7 +134,7 @@ struct PtrArray9 {
 };
 
 template <bool HAS_ADDEND, bool FUSE_NORM, int MAX_ELEMS_PER_THR>
-__launch_bounds__(256, 4)
+__launch_bounds__(256, (MAX_ELEMS_PER_THR > 9) ? 2 : 4)
 __global__ void inkling2_residual_mix_kernel(
     PtrArray9 sources,
     const __nv_bfloat16 * __restrict__ addend,
@@ -161,76 +161,109 @@ __global__ void inkling2_residual_mix_kernel(
 
     // Preload source RMS norms once across streams (at most 9 sources).
     float src_inv[9];
-    for (int s = 0; s < n_sources; ++s) {
-        float ss = 0.0f;
-        const __nv_bfloat16 * sp = sources.p[s] + (int64_t)row * H;
-        for (int c = tid; c < H; c += 256) {
-            float v = __bfloat162float(sp[c]);
-            if constexpr (HAS_ADDEND) {
-                if (s == n_sources - 1) v += __bfloat162float(addend[(int64_t)row * H + c]);
-            }
-            ss += v * v;
-        }
-        const float tot_ss = block_reduce_sum<8>(ss, sm_warp);
-        src_inv[s] = rsqrtf(tot_ss / (float)H + eps);
-    }
-
-    for (int st = 0; st < n_streams; ++st) {
-        const float * qp = queries + (int64_t)st * H;
-        float scores[9];
-        float max_s = -1e30f;
-        for (int s = 0; s < n_sources; ++s) {
+#pragma unroll
+    for (int s = 0; s < 9; ++s) {
+        if (s < n_sources) {
+            float ss = 0.0f;
             const __nv_bfloat16 * sp = sources.p[s] + (int64_t)row * H;
-            float dot = 0.0f;
             for (int c = tid; c < H; c += 256) {
                 float v = __bfloat162float(sp[c]);
                 if constexpr (HAS_ADDEND) {
                     if (s == n_sources - 1) v += __bfloat162float(addend[(int64_t)row * H + c]);
                 }
-                dot += v * qp[c];
+                ss += v * v;
             }
-            const float tot_dot = block_reduce_sum<8>(dot, sm_warp);
-            scores[s] = tot_dot * src_inv[s];
-            max_s = fmaxf(max_s, scores[s]);
+            const float tot_ss = block_reduce_sum<8>(ss, sm_warp);
+            src_inv[s] = rsqrtf(tot_ss / (float)H + eps);
+        } else {
+            src_inv[s] = 0.0f;
+        }
+    }
+
+    for (int st = 0; st < 3; ++st) {
+        if (st >= n_streams) break;
+        const float * qp = queries + (int64_t)st * H;
+        float scores[9];
+        float max_s = -1e30f;
+#pragma unroll
+        for (int s = 0; s < 9; ++s) {
+            if (s < n_sources) {
+                const __nv_bfloat16 * sp = sources.p[s] + (int64_t)row * H;
+                float dot = 0.0f;
+                for (int c = tid; c < H; c += 256) {
+                    float v = __bfloat162float(sp[c]);
+                    if constexpr (HAS_ADDEND) {
+                        if (s == n_sources - 1) v += __bfloat162float(addend[(int64_t)row * H + c]);
+                    }
+                    dot += v * qp[c];
+                }
+                const float tot_dot = block_reduce_sum<8>(dot, sm_warp);
+                scores[s] = tot_dot * src_inv[s];
+                max_s = fmaxf(max_s, scores[s]);
+            } else {
+                scores[s] = -1e30f;
+            }
         }
         float denom = 0.0f;
         float probs[9];
-        for (int s = 0; s < n_sources; ++s) {
-            probs[s] = expf(scores[s] - max_s);
-            denom += probs[s];
+#pragma unroll
+        for (int s = 0; s < 9; ++s) {
+            if (s < n_sources) {
+                probs[s] = expf(scores[s] - max_s);
+                denom += probs[s];
+            } else {
+                probs[s] = 0.0f;
+            }
         }
         const float inv_denom = 1.0f / denom;
-        for (int s = 0; s < n_sources; ++s) probs[s] *= inv_denom;
+#pragma unroll
+        for (int s = 0; s < 9; ++s) {
+            probs[s] *= inv_denom;
+        }
 
         float mixed_reg[MAX_ELEMS_PER_THR];
         float out_ss = 0.0f;
-        int idx = 0;
-        for (int c = tid; c < H; c += 256, ++idx) {
-            float acc = 0.0f;
-            for (int s = 0; s < n_sources; ++s) {
-                float v = __bfloat162float(sources.p[s][(int64_t)row * H + c]);
-                if constexpr (HAS_ADDEND) {
-                    if (s == n_sources - 1) v += __bfloat162float(addend[(int64_t)row * H + c]);
+#pragma unroll
+        for (int idx = 0; idx < MAX_ELEMS_PER_THR; ++idx) {
+            const int c = tid + idx * 256;
+            if (c < H) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int s = 0; s < 9; ++s) {
+                    if (s < n_sources) {
+                        float v = __bfloat162float(sources.p[s][(int64_t)row * H + c]);
+                        if constexpr (HAS_ADDEND) {
+                            if (s == n_sources - 1) v += __bfloat162float(addend[(int64_t)row * H + c]);
+                        }
+                        acc = __fmaf_rn(probs[s] * src_inv[s], v, acc);
+                    }
                 }
-                acc = __fmaf_rn(probs[s] * src_inv[s], v, acc);
+                mixed_reg[idx] = acc;
+                if constexpr (FUSE_NORM) out_ss += acc * acc;
+            } else {
+                mixed_reg[idx] = 0.0f;
             }
-            mixed_reg[idx] = acc;
-            if constexpr (FUSE_NORM) out_ss += acc * acc;
         }
         if constexpr (FUSE_NORM) {
             const float tot_ss = block_reduce_sum<8>(out_ss, sm_warp);
             const float out_inv = rsqrtf(tot_ss / (float)H + eps);
-            const float * np = norms[st];
-            __nv_bfloat16 * dst = reinterpret_cast<__nv_bfloat16 *>(outs[st]) + (int64_t)row * H;
-            idx = 0;
-            for (int c = tid; c < H; c += 256, ++idx) {
-                dst[c] = __float2bfloat16(mixed_reg[idx] * out_inv * np[c]);
+            const float * np = (st == 0) ? norm0 : ((st == 1) ? norm1 : norm2);
+            __nv_bfloat16 * dst = reinterpret_cast<__nv_bfloat16 *>((st == 0) ? out0 : ((st == 1) ? out1 : out2)) + (int64_t)row * H;
+#pragma unroll
+            for (int idx = 0; idx < MAX_ELEMS_PER_THR; ++idx) {
+                const int c = tid + idx * 256;
+                if (c < H) {
+                    dst[c] = __float2bfloat16(mixed_reg[idx] * out_inv * np[c]);
+                }
             }
         } else {
-            float * dst = reinterpret_cast<float *>(outs[st]) + (int64_t)row * H;
-            idx = 0;
-            for (int c = tid; c < H; c += 256, ++idx) {
-                dst[c] = mixed_reg[idx];
+            float * dst = reinterpret_cast<float *>((st == 0) ? out0 : ((st == 1) ? out1 : out2)) + (int64_t)row * H;
+#pragma unroll
+            for (int idx = 0; idx < MAX_ELEMS_PER_THR; ++idx) {
+                const int c = tid + idx * 256;
+                if (c < H) {
+                    dst[c] = mixed_reg[idx];
+                }
             }
         }
     }
@@ -694,23 +727,31 @@ __global__ void inkling2_gate_mix_rmsnorm_kernel(
 
     float mixed_reg[16];
     float ss = 0.0f;
-    int idx = 0;
     const __nv_bfloat16 * fg = forget_gain + (int64_t)row * (2 * H);
-    for (int c = tid; c < H; c += 256, ++idx) {
-        const float h = hidden[(int64_t)row * H + c];
-        const float m = p0 * __bfloat162float(n0[(int64_t)row * H + c])
-                      + p1 * __bfloat162float(n1[(int64_t)row * H + c]);
-        const float f = tanhf(__bfloat162float(fg[c]));
-        const float g = tanhf(__bfloat162float(fg[H + c]));
-        const float mix = (1.0f - f) * h + g * m;
-        mixed_reg[idx] = mix;
-        ss += mix * mix;
+#pragma unroll
+    for (int idx = 0; idx < 16; ++idx) {
+        const int c = tid + idx * 256;
+        if (c < H) {
+            const float h = hidden[(int64_t)row * H + c];
+            const float m = p0 * __bfloat162float(n0[(int64_t)row * H + c])
+                          + p1 * __bfloat162float(n1[(int64_t)row * H + c]);
+            const float f = tanhf(__bfloat162float(fg[c]));
+            const float g = tanhf(__bfloat162float(fg[H + c]));
+            const float mix = (1.0f - f) * h + g * m;
+            mixed_reg[idx] = mix;
+            ss += mix * mix;
+        } else {
+            mixed_reg[idx] = 0.0f;
+        }
     }
     const float inv = rsqrtf(block_reduce_sum<8>(ss, sm_warp) / (float)H + eps);
     __nv_bfloat16 * dst = out + (int64_t)row * H;
-    idx = 0;
-    for (int c = tid; c < H; c += 256, ++idx) {
-        dst[c] = __float2bfloat16(mixed_reg[idx] * inv * norm_w[c]);
+#pragma unroll
+    for (int idx = 0; idx < 16; ++idx) {
+        const int c = tid + idx * 256;
+        if (c < H) {
+            dst[c] = __float2bfloat16(mixed_reg[idx] * inv * norm_w[c]);
+        }
     }
 }
 
@@ -2421,8 +2462,8 @@ __global__ void inkling2_bf16_router_topk8_kernel(
             sb[i] = sig + bias[e];
             idx[i] = e;
         }
-        int chosen_id[8];
-        float chosen_s[8];
+        int my_id = 0;
+        float my_s = 0.0f;
         float sum_s = 0.0f;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -2448,8 +2489,10 @@ __global__ void inkling2_bf16_router_topk8_kernel(
                     best_s = os;
                 }
             }
-            chosen_id[k] = best_e;
-            chosen_s[k] = best_s;
+            if (lane == k) {
+                my_id = best_e;
+                my_s = best_s;
+            }
             sum_s += best_s;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -2458,8 +2501,8 @@ __global__ void inkling2_bf16_router_topk8_kernel(
         }
         if (lane < 8) {
             const float inv = route_scale / (sum_s + 1e-20f);
-            topk_ids[(int64_t)tok * 8 + lane] = chosen_id[lane];
-            topk_weights[(int64_t)tok * 8 + lane] = chosen_s[lane] * inv;
+            topk_ids[(int64_t)tok * 8 + lane] = my_id;
+            topk_weights[(int64_t)tok * 8 + lane] = my_s * inv;
         }
     }
 }

@@ -43,6 +43,31 @@ def q4_0_embed_row_bytes(hidden_size: int) -> tuple[int, int]:
     return qs_row_bytes, scales_row_bytes
 
 
+def embed_gpu_cache_bytes(slots: int, hidden_size: int = 2304) -> int:
+    """Exact persistent device byte footprint of a 4-way set-associative GPU Q4_0 embedding cache."""
+    if slots == 0:
+        return 0
+    if slots < 4 or (slots & (slots - 1)) != 0:
+        raise ValueError(f"GPU embed cache slots must be 0 or a power of 2 >= 4, got {slots}")
+    qs_row_bytes, scales_row_bytes = q4_0_embed_row_bytes(hidden_size)
+    num_sets = slots >> 2
+    return int(slots * (qs_row_bytes + scales_row_bytes) + num_sets * (4 * 4 + 1))
+
+
+def _alloc_persistent_zeros(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Allocate zero-initialized persistent device storage when active, else standard torch.zeros."""
+    if device.type == "cuda":
+        try:
+            from ignition.preparation.persistent import persistent_empty
+
+            t = persistent_empty(shape, dtype, device)
+            t.zero_()
+            return t
+        except Exception:  # noqa: BLE001
+            pass
+    return torch.zeros(shape, dtype=dtype, device=device)
+
+
 @dataclass
 class DiskQ4EmbedCoreData:
     """Export-time backing files and Helios EngramTable metadata for disk-backed Q4_0 embed."""
@@ -133,10 +158,12 @@ class DiskQ4EmbedStage:
     hashes: torch.Tensor           # int64 [max_tokens, 1]
     mailbox_owner: object          # MappedHost allocation owner (or Tensor fallback)
     mailbox: torch.Tensor          # int64 [max_tokens + 1] device view
-    ready: object                  # torch.cuda.Event(external=True)
-    timings: ReadinessTimings
-    wait: PreparedReadinessWait
+    ready: object                  # torch.cuda.Event(external=True) or None on CPU
+    timings: ReadinessTimings | None
+    wait: PreparedReadinessWait | None
     interval: int
+    cold_ids_scratch: torch.Tensor
+    hit_slots_scratch: torch.Tensor
 
     @classmethod
     def allocate(
@@ -147,15 +174,19 @@ class DiskQ4EmbedStage:
         max_tokens: int,
         device: torch.device,
         *,
-        timings: ReadinessTimings,
+        timings: ReadinessTimings | None,
         interval: int,
         host_allocator=None,
     ) -> DiskQ4EmbedStage:
         from ignition.components.readiness import PreparedReadinessWait
 
         qs_row_bytes, scales_row_bytes = q4_0_embed_row_bytes(hidden_size)
-        staged_qs = torch.zeros((max_tokens, qs_row_bytes), dtype=torch.uint8, device=device)
-        staged_scales = torch.zeros((max_tokens, scales_row_bytes), dtype=torch.uint8, device=device)
+        # Pack staging & lookup scratch into PersistentTensorArena (in export_zero_ranges) so
+        # prefill_chunk >= 2048 (> 1 MiB staged_qs) never strands a 20 MiB PyTorch large-pool slab.
+        staged_qs = _alloc_persistent_zeros((max_tokens, qs_row_bytes), torch.uint8, device)
+        staged_scales = _alloc_persistent_zeros((max_tokens, scales_row_bytes), torch.uint8, device)
+        cold_ids_scratch = _alloc_persistent_zeros((max_tokens,), torch.int64, device)
+        hit_slots_scratch = _alloc_persistent_zeros((max_tokens,), torch.int32, device)
         hashes = torch.full((max_tokens, 1), -1, dtype=torch.int64, device=device)
         if host_allocator is not None:
             mailbox_owner = host_allocator(f"{prefix}_requests", (max_tokens + 1,), torch.int64)
@@ -164,9 +195,14 @@ class DiskQ4EmbedStage:
         else:
             mailbox_owner = torch.zeros((max_tokens + 1,), dtype=torch.int64, device=device)
             mailbox = mailbox_owner
-        ready = torch.cuda.Event(external=True)
-        ready.record(torch.cuda.current_stream(device))
-        wait = PreparedReadinessWait(timings, interval)
+        if device.type == "cuda":
+            assert timings is not None
+            ready = torch.cuda.Event(external=True)
+            ready.record(torch.cuda.current_stream(device))
+            wait = PreparedReadinessWait(timings, interval)
+        else:
+            ready = None
+            wait = None
         return cls(
             prefix=prefix,
             vocab_size=vocab_size,
@@ -181,7 +217,12 @@ class DiskQ4EmbedStage:
             timings=timings,
             wait=wait,
             interval=interval,
+            cold_ids_scratch=cold_ids_scratch,
+            hit_slots_scratch=hit_slots_scratch,
         )
+
+    def zero_tensors(self) -> tuple[torch.Tensor, ...]:
+        return (self.staged_qs, self.staged_scales, self.cold_ids_scratch, self.hit_slots_scratch)
 
     def buffers(self) -> dict[str, torch.Tensor]:
         return {
@@ -192,12 +233,24 @@ class DiskQ4EmbedStage:
         }
 
     def events(self) -> dict[str, int]:
-        return {f"{self.prefix}_ready": int(self.ready.cuda_event)}
+        return {} if self.ready is None else {f"{self.prefix}_ready": int(self.ready.cuda_event)}
+
+    def _publish_mailbox(self, ids: torch.Tensor, *, sequence: torch.Tensor) -> None:
+        if ids.device.type == "cuda":
+            from ignition.components.ngram_delivery import publish_requests
+
+            publish_requests(ids, self.mailbox, sequence)
+            return
+        flag = int(self.mailbox.numel()) - 1
+        n = min(int(ids.numel()), flag)
+        if flag > n:
+            self.mailbox[n:flag].fill_(-1)
+        if n > 0:
+            self.mailbox[:n].copy_(ids[:n].to(torch.int64))
+        self.mailbox[flag] = sequence.reshape(-1)[0].to(torch.int64)
 
     def publish(self, token_ids: torch.Tensor, *, sequence: torch.Tensor, total_rows: int) -> None:
         """Sanitize and publish exactly `total_rows` row IDs to this stage's MappedHost mailbox."""
-        from ignition.components.ngram_delivery import publish_requests
-
         flat = token_ids.reshape(-1).to(torch.int64)
         valid = (flat >= 0) & (flat < self.vocab_size)
         safe = torch.where(valid, flat, -1)
@@ -206,16 +259,20 @@ class DiskQ4EmbedStage:
             safe = torch.cat((safe, pad), dim=0)
         elif safe.numel() > total_rows:
             safe = safe[:total_rows]
-        publish_requests(safe.contiguous(), self.mailbox, sequence)
+        self._publish_mailbox(safe.contiguous(), sequence=sequence)
+
+    def publish_sanitized(self, cold_ids: torch.Tensor, *, sequence: torch.Tensor) -> None:
+        """Publish pre-sanitized int64[total_rows] row IDs (with `-1` for hits/pad) directly."""
+        self._publish_mailbox(cold_ids.contiguous(), sequence=sequence)
 
     def publish_noop(self, *, sequence: torch.Tensor, total_rows: int) -> None:
         """Publish all `-1` padding rows so Helios performs 0 disk reads and signals readiness immediately."""
-        from ignition.components.ngram_delivery import publish_requests
-
         empty_ids = torch.full((total_rows,), -1, dtype=torch.int64, device=self.staged_qs.device)
-        publish_requests(empty_ids, self.mailbox, sequence)
+        self._publish_mailbox(empty_ids, sequence=sequence)
 
     def wait_ready(self) -> None:
+        if self.ready is None or self.timings is None or self.wait is None:
+            return
         from ignition.components.readiness import wait_for_readiness
 
         barrier_in, barrier_out = self.wait.operands(self.staged_qs)
@@ -245,13 +302,134 @@ class DiskQ4EmbedStage:
 
 
 @dataclass
+class DiskQ4EmbedGpuCache:
+    """4-way set-associative GPU-resident Q4_0 embedding cache in front of disk-backed EngramTable.
+
+    Allocates persistent zero-initialized device tensors (`export_zero_ranges`, 0 bytes on disk):
+      - `qs`:     uint8 [slots, H // 2]   (e.g. 16384 slots -> 18.00 MiB)
+      - `scales`: uint8 [slots, H // 16]  (e.g. 16384 slots ->  2.25 MiB)
+      - `tags`:   int32 [num_sets, 4]     (token_id + 1, 0 = empty; 64 KiB)
+      - `rr`:     uint8 [num_sets]        (round-robin victim way 0..3; 4 KiB)
+    """
+
+    slots: int
+    num_sets: int
+    vocab_size: int
+    hidden_size: int
+    qs: torch.Tensor
+    scales: torch.Tensor
+    tags: torch.Tensor
+    rr: torch.Tensor
+
+    @classmethod
+    def allocate(
+        cls,
+        slots: int,
+        vocab_size: int,
+        hidden_size: int,
+        device: torch.device,
+    ) -> DiskQ4EmbedGpuCache:
+        if slots < 4 or (slots & (slots - 1)) != 0:
+            raise ValueError(f"GPU embed cache slots must be a power of 2 >= 4, got {slots}")
+        num_sets = slots >> 2
+        qs_row_bytes, scales_row_bytes = q4_0_embed_row_bytes(hidden_size)
+        return cls(
+            slots=slots,
+            num_sets=num_sets,
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            qs=_alloc_persistent_zeros((slots, qs_row_bytes), torch.uint8, device),
+            scales=_alloc_persistent_zeros((slots, scales_row_bytes), torch.uint8, device),
+            tags=_alloc_persistent_zeros((num_sets, 4), torch.int32, device),
+            rr=_alloc_persistent_zeros((num_sets,), torch.uint8, device),
+        )
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.qs.nbytes + self.scales.nbytes + self.tags.nbytes + self.rr.nbytes)
+
+    def zero_tensors(self) -> tuple[torch.Tensor, ...]:
+        return (self.qs, self.scales, self.tags, self.rr)
+
+    def reset(self) -> None:
+        """Clear tags and round-robin victim state so cold-start step 0 sees an empty cache."""
+        self.tags.zero_()
+        self.rr.zero_()
+
+    def lookup(
+        self,
+        token_ids: torch.Tensor,
+        *,
+        total_rows: int,
+        cold_ids: torch.Tensor | None = None,
+        hit_slots: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from .pq2_q8_linear import op_q4_0_gpu_cache_lookup
+
+        flat = token_ids.reshape(-1).contiguous()
+        n = min(int(flat.numel()), int(total_rows))
+        if int(flat.numel()) > n:
+            flat = flat[:n].contiguous()
+        if cold_ids is None or int(cold_ids.numel()) != int(total_rows):
+            cold_ids = (
+                cold_ids[:total_rows]
+                if (cold_ids is not None and int(cold_ids.numel()) >= int(total_rows))
+                else torch.empty((total_rows,), dtype=torch.int64, device=flat.device)
+            )
+        if hit_slots is None or int(hit_slots.numel()) != n:
+            hit_slots = (
+                hit_slots[:n]
+                if (hit_slots is not None and int(hit_slots.numel()) >= n)
+                else torch.empty((n,), dtype=torch.int32, device=flat.device)
+            )
+        op_q4_0_gpu_cache_lookup(flat, self.tags, cold_ids, hit_slots, self.vocab_size, self.num_sets)
+        return cold_ids, hit_slots
+
+    def dequant_and_insert(
+        self,
+        stage: DiskQ4EmbedStage,
+        token_ids: torch.Tensor,
+        cold_ids: torch.Tensor,
+        hit_slots: torch.Tensor,
+    ) -> torch.Tensor:
+        from .pq2_q8_linear import op_q4_0_gpu_cache_insert, op_q4_0_hybrid_embed_dequant_bf16
+
+        n = int(hit_slots.numel())
+        out = torch.empty((n, self.hidden_size), dtype=torch.bfloat16, device=self.qs.device)
+        op_q4_0_hybrid_embed_dequant_bf16(
+            self.qs,
+            self.scales,
+            stage.staged_qs,
+            stage.staged_scales,
+            hit_slots,
+            cold_ids,
+            out,
+            self.slots,
+        )
+        op_q4_0_gpu_cache_insert(
+            cold_ids,
+            stage.staged_qs,
+            stage.staged_scales,
+            self.qs,
+            self.scales,
+            self.tags,
+            self.rr,
+            n,
+            self.hidden_size,
+            self.num_sets,
+        )
+        return out.view(*token_ids.shape, self.hidden_size)
+
+
+@dataclass
 class DiskQ4EmbedState:
     """Two-stage (or single-stage non-DSpark) disk-backed Q4_0 embedding coordinator."""
 
     stage0: DiskQ4EmbedStage
     stage1: DiskQ4EmbedStage | None
-    timings: ReadinessTimings
+    timings: ReadinessTimings | None
     core_data: DiskQ4EmbedCoreData | None = None
+    gpu_cache: DiskQ4EmbedGpuCache | None = None
 
     @classmethod
     def allocate(
@@ -265,11 +443,12 @@ class DiskQ4EmbedState:
         dspark: bool,
         host_allocator=None,
         core_data: DiskQ4EmbedCoreData | None = None,
+        gpu_cache_slots: int = 0,
     ) -> DiskQ4EmbedState:
         from ignition.components.readiness import ReadinessTimings
 
         n_stages = 2 if dspark else 1
-        timings = ReadinessTimings.allocate(frame, n_stages)
+        timings = ReadinessTimings.allocate(frame, n_stages) if device.type == "cuda" else None
         stage0 = DiskQ4EmbedStage.allocate(
             "embed_stage0",
             vocab_size,
@@ -294,7 +473,24 @@ class DiskQ4EmbedState:
             if dspark
             else None
         )
-        return cls(stage0=stage0, stage1=stage1, timings=timings, core_data=core_data)
+        gpu_cache = (
+            DiskQ4EmbedGpuCache.allocate(gpu_cache_slots, vocab_size, hidden_size, device)
+            if gpu_cache_slots > 0
+            else None
+        )
+        return cls(stage0=stage0, stage1=stage1, timings=timings, core_data=core_data, gpu_cache=gpu_cache)
+
+    def zero_tensors(self) -> tuple[torch.Tensor, ...]:
+        tensors: list[torch.Tensor] = list(self.stage0.zero_tensors())
+        if self.stage1 is not None:
+            tensors.extend(self.stage1.zero_tensors())
+        if self.gpu_cache is not None:
+            tensors.extend(self.gpu_cache.zero_tensors())
+        return tuple(tensors)
+
+    def reset_cache(self) -> None:
+        if self.gpu_cache is not None:
+            self.gpu_cache.reset()
 
     @property
     def stage_names(self) -> tuple[str, ...]:
@@ -305,7 +501,8 @@ class DiskQ4EmbedState:
         return (0, 1) if self.stage1 is not None else (0,)
 
     def buffers(self) -> dict[str, torch.Tensor]:
-        out = {**self.timings.buffers(), **self.stage0.buffers()}
+        out = {} if self.timings is None else dict(self.timings.buffers())
+        out.update(self.stage0.buffers())
         if self.stage1 is not None:
             out.update(self.stage1.buffers())
         return out
@@ -334,6 +531,21 @@ class DiskQ4EmbedState:
         total_rows: int,
     ) -> torch.Tensor:
         """Fetch and dequantize `token_ids` on stage 0 (and publish `-1` noop to stage 1 if active)."""
+        if self.gpu_cache is not None:
+            cold_ids, hit_slots = self.gpu_cache.lookup(
+                token_ids,
+                total_rows=total_rows,
+                cold_ids=self.stage0.cold_ids_scratch,
+                hit_slots=self.stage0.hit_slots_scratch,
+            )
+            self.stage0.publish_sanitized(cold_ids, sequence=sequence)
+            if self.stage1 is not None:
+                self.stage1.publish_noop(sequence=sequence, total_rows=total_rows)
+            self.stage0.wait_ready()
+            if self.stage1 is not None:
+                self.stage1.wait_ready()
+            return self.gpu_cache.dequant_and_insert(self.stage0, token_ids, cold_ids, hit_slots)
+
         self.stage0.publish(token_ids, sequence=sequence, total_rows=total_rows)
         if self.stage1 is not None:
             self.stage1.publish_noop(sequence=sequence, total_rows=total_rows)
@@ -350,6 +562,17 @@ class DiskQ4EmbedState:
         total_rows: int,
     ) -> torch.Tensor:
         """Stage 0 of speculative round: fetch and dequantize `[B]` pending tokens before DSpark draft."""
+        if self.gpu_cache is not None:
+            cold_ids, hit_slots = self.gpu_cache.lookup(
+                pending_ids,
+                total_rows=total_rows,
+                cold_ids=self.stage0.cold_ids_scratch,
+                hit_slots=self.stage0.hit_slots_scratch,
+            )
+            self.stage0.publish_sanitized(cold_ids, sequence=sequence)
+            self.stage0.wait_ready()
+            return self.gpu_cache.dequant_and_insert(self.stage0, pending_ids, cold_ids, hit_slots)
+
         self.stage0.publish(pending_ids, sequence=sequence, total_rows=total_rows)
         self.stage0.wait_ready()
         return self.stage0.dequant(pending_ids)
@@ -363,6 +586,17 @@ class DiskQ4EmbedState:
     ) -> torch.Tensor:
         """Stage 1 of speculative round: fetch and dequantize `[B, w-1]` mid-graph draft tokens before verify."""
         assert self.stage1 is not None, "speculative draft embed requires stage1"
+        if self.gpu_cache is not None:
+            cold_ids, hit_slots = self.gpu_cache.lookup(
+                draft_ids,
+                total_rows=total_rows,
+                cold_ids=self.stage1.cold_ids_scratch,
+                hit_slots=self.stage1.hit_slots_scratch,
+            )
+            self.stage1.publish_sanitized(cold_ids, sequence=sequence)
+            self.stage1.wait_ready()
+            return self.gpu_cache.dequant_and_insert(self.stage1, draft_ids, cold_ids, hit_slots)
+
         self.stage1.publish(draft_ids, sequence=sequence, total_rows=total_rows)
         self.stage1.wait_ready()
         return self.stage1.dequant(draft_ids)

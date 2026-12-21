@@ -230,20 +230,24 @@ __global__ void fwht_1024_bf16_kernel(
         }
     }
 
+    auto bfly_stage = [&](auto step_c) {
+        constexpr int STEP = decltype(step_c)::value;
 #pragma unroll
-    for (int h = WARP_SIZE; h < N; h *= 2) {
-        const int step = h / WARP_SIZE;
+        for (int j = 0; j < EL_W; j += 2 * STEP) {
 #pragma unroll
-        for (int j = 0; j < EL_W; j += 2 * step) {
-#pragma unroll
-            for (int k = 0; k < step; ++k) {
+            for (int k = 0; k < STEP; ++k) {
                 const float x = reg[j + k];
-                const float y = reg[j + k + step];
+                const float y = reg[j + k + STEP];
                 reg[j + k]        = x + y;
-                reg[j + k + step] = x - y;
+                reg[j + k + STEP] = x - y;
             }
         }
-    }
+    };
+    bfly_stage(std::integral_constant<int, 1>{});
+    bfly_stage(std::integral_constant<int, 2>{});
+    bfly_stage(std::integral_constant<int, 4>{});
+    bfly_stage(std::integral_constant<int, 8>{});
+    bfly_stage(std::integral_constant<int, 16>{});
 
 #pragma unroll
     for (int i = 0; i < EL_W; ++i) {
@@ -2218,8 +2222,54 @@ __global__ void mul_mat_vec_ptq2_sw8_kernel(
         };
 
         do_mat(qs, scales, sum);
-        if constexpr (HAS_GATE) {
+        if constexpr (HAS_GATE && NCOLS < 8) {
             do_mat(gqs, gscales, sum_g);
+        }
+    }
+    if constexpr (HAS_GATE && NCOLS >= 8) {
+        for (int kbx = slane; kbx < bpr; kbx += 8) {
+            int4 dsraw[NCOLS];
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                dsraw[j] = __ldg((const int4 *)ycol[j] + 8 * bpr + kbx);
+            }
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                const int64_t bi = row_base[i] + kbx;
+                const uint4 w0 = USE_CS ? ld_cs_u4(gqs + bi * 2 + 0) : __ldg(gqs + bi * 2 + 0);
+                const uint4 w1 = USE_CS ? ld_cs_u4(gqs + bi * 2 + 1) : __ldg(gqs + bi * 2 + 1);
+                const float dw = __half2float(__ldg(gscales + bi));
+                float acc[NCOLS];
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const uint32_t wa = (s == 0) ? w0.x : ((s == 1) ? w0.z : ((s == 2) ? w1.x : w1.z));
+                    const uint32_t wb = (s == 0) ? w0.y : ((s == 1) ? w0.w : ((s == 2) ? w1.y : w1.w));
+                    const uint32_t qa0 = wa & 0x03030303u, qa1 = (wa >> 2) & 0x03030303u;
+                    const uint32_t qa2 = (wa >> 4) & 0x03030303u, qa3 = (wa >> 6) & 0x03030303u;
+                    const uint32_t qb0 = wb & 0x03030303u, qb1 = (wb >> 2) & 0x03030303u;
+                    const uint32_t qb2 = (wb >> 4) & 0x03030303u, qb3 = (wb >> 6) & 0x03030303u;
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) {
+                        const int4 a0 = __ldg((const int4 *)ycol[j] + (2 * s + 0) * bpr + kbx);
+                        const int4 a1 = __ldg((const int4 *)ycol[j] + (2 * s + 1) * bpr + kbx);
+                        int sumi = 0;
+                        sumi = dp4a_us(qa0, a0.x, sumi); sumi = dp4a_us(qa1, a0.y, sumi);
+                        sumi = dp4a_us(qa2, a0.z, sumi); sumi = dp4a_us(qa3, a0.w, sumi);
+                        sumi = dp4a_us(qb0, a1.x, sumi); sumi = dp4a_us(qb1, a1.y, sumi);
+                        sumi = dp4a_us(qb2, a1.z, sumi); sumi = dp4a_us(qb3, a1.w, sumi);
+                        const __half2 ds = ((const __half2 *)&dsraw[j])[s];
+                        const float d8 = __low2float(ds);
+                        const int isum = (int)__half_as_short(__high2half(ds));
+                        acc[j] = __fmaf_rn(d8, (float)(sumi - isum), acc[j]);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    sum_g[j][i] = __fmaf_rn(dw, acc[j], sum_g[j][i]);
+                }
+            }
         }
     }
 
