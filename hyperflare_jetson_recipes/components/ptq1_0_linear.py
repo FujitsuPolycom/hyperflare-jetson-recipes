@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import importlib
+import os
 from pathlib import Path
+import platform
 import torch
 from torch.utils.cpp_extension import load as load_cpp_extension
 
@@ -15,11 +18,18 @@ from ignition.preparation.persistent import persistent_empty
 
 @lru_cache(maxsize=1)
 def _ptq1_ext():
+    try:
+        return importlib.import_module("hyperflare_ptq1_0_cuda")
+    except ImportError:
+        pass
     src = Path(__file__).resolve().parents[1] / "csrc" / "ptq1_0_ops.cu"
+    extra_cuda_cflags = ["-O3", "--use_fast_math", "-std=c++20"]
+    if platform.machine().lower() in ("aarch64", "arm64") or "aarch64" in os.environ.get("CXX", "").lower():
+        extra_cuda_cflags.append("-Xcompiler=-mno-outline-atomics")
     return load_cpp_extension(
         name="hyperflare_ptq1_0_cuda",
         sources=[str(src)],
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++20"],
+        extra_cuda_cflags=extra_cuda_cflags,
         verbose=False,
     )
 

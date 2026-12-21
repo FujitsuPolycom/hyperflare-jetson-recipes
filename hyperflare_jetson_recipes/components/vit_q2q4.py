@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import importlib
+import os
 from pathlib import Path
+import platform
 import torch
 import torch.nn.functional as F
 from torch.utils.cpp_extension import load as load_cpp_extension
@@ -19,11 +22,18 @@ from .ptq1_0_linear import PTQ1Workspace
 
 @lru_cache(maxsize=1)
 def _vit_q2q4_ext():
+    try:
+        return importlib.import_module("hyperflare_vit_q2q4_cuda")
+    except ImportError:
+        pass
     src = Path(__file__).resolve().parents[1] / "csrc" / "vit_q2q4_ops.cu"
+    extra_cuda_cflags = ["-O3", "--use_fast_math", "-std=c++20"]
+    if platform.machine().lower() in ("aarch64", "arm64") or "aarch64" in os.environ.get("CXX", "").lower():
+        extra_cuda_cflags.append("-Xcompiler=-mno-outline-atomics")
     return load_cpp_extension(
         name="hyperflare_vit_q2q4_cuda",
         sources=[str(src)],
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++20"],
+        extra_cuda_cflags=extra_cuda_cflags,
         verbose=False,
     )
 

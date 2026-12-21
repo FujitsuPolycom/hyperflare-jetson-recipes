@@ -7,8 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import lru_cache
+import importlib
 import math
+import os
 from pathlib import Path
+import platform
 
 import torch
 from torch.utils.cpp_extension import load as load_cpp_extension
@@ -33,7 +36,14 @@ _KV_MODE_BY_NAME = {
 
 @lru_cache(maxsize=1)
 def _fa2_sm87_ext():
+    try:
+        return importlib.import_module("hyperflare_fa2_sm87_cuda")
+    except ImportError:
+        pass
     csrc_dir = Path(__file__).resolve().parents[1] / "csrc" / "fa2_sm87"
+    extra_cuda_cflags = ["-O3", "--use_fast_math", "-std=c++20"]
+    if platform.machine().lower() in ("aarch64", "arm64") or "aarch64" in os.environ.get("CXX", "").lower():
+        extra_cuda_cflags.append("-Xcompiler=-mno-outline-atomics")
     return load_cpp_extension(
         name="hyperflare_fa2_sm87_cuda",
         sources=[
@@ -45,7 +55,7 @@ def _fa2_sm87_ext():
             str(csrc_dir / "fa2_sm87_ragged.cu"),
         ],
         extra_include_paths=[str(csrc_dir)],
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++20"],
+        extra_cuda_cflags=extra_cuda_cflags,
         verbose=False,
     )
 
