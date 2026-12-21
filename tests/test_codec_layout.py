@@ -175,7 +175,7 @@ def test_inkling2_mini_emits_valid_per_plane_k4v8_codec_layout():
         ring_len = cfg.ring_len(prefill_chunk)
         for mode in ("swa_ring", "ring_all"):
             dl = draft_kv_layout(cfg, prefill_chunk=prefill_chunk, dspark=True, draft_kv_mode=mode)
-            assert dl.ring_local_len == max(1024, prefill_chunk)
+            assert dl.ring_local_len == 1024
             if mode == "ring_all":
                 assert dl.ring_global_len == max(2048, prefill_chunk)
             layout = continuation_layout(cfg, prefill_chunk=prefill_chunk, dspark=True, draft_kv_mode=mode)
@@ -204,3 +204,26 @@ def test_inkling2_mini_emits_valid_per_plane_k4v8_codec_layout():
                 dg_off = layout.region("draft_global_kv").offset
                 assert by_key[("state_pool", dg_off)] == (65_536, E.BYTES)
                 assert by_key[("state_pool", dg_off + 73_728)] == (131_072, E.FP8_PAGE_512)
+
+
+def test_local_draft_ring_preserves_the_final_window_across_wrap_and_padding():
+    from hyperflare_jetson_recipes.recipes.inkling2_mini.dspark import _local_ring_positions
+
+    window = 1024
+    for chunk in (128, 1024, 1536, 2048, 4096):
+        offset = torch.arange(chunk)
+        for start in (0, 103, 1023, 1024, 17801):
+            for count in (0, 1, min(chunk, 1023), min(chunk, 1025), chunk - 1, chunk):
+                pos = torch.where(offset < count, start + offset, -1)
+                selected = _local_ring_positions(pos, offset, torch.full_like(offset, count), window)
+                actual = selected[selected >= 0]
+                expected = torch.arange(start + max(0, count - window), start + count)
+                assert torch.equal(actual, expected)
+                slots = actual % window
+                assert len(set(slots.tolist())) == len(actual)
+                ring = torch.full((window,), -1, dtype=torch.long)
+                previous = torch.arange(max(0, start - window), start)
+                ring[previous % window] = previous
+                ring[slots] = actual
+                history = torch.arange(max(0, start + count - window), start + count)
+                assert torch.equal(ring[history % window], history)

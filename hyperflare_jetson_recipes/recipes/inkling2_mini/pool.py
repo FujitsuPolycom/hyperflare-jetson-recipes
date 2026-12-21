@@ -62,10 +62,9 @@ def draft_kv_layout(
 
     local_layers = tuple(i for i in all_layers if i in dc.local_layers)
     global_layers = tuple(i for i in all_layers if i not in dc.local_layers)
-    # DSpark only attends during speculative draft (never during prefill), and every prefill
-    # chunk <= 1024 writes monotonically without self-collision into a sliding_window ring.
+    # DSpark reads the local ring only after prefill has committed its final window.
     min_chunk_aligned = ((prefill_chunk + PAGE_TOKENS - 1) // PAGE_TOKENS) * PAGE_TOKENS
-    ring_local_len = max(dc.sliding_window, min_chunk_aligned)
+    ring_local_len = dc.sliding_window
     if ring_local_len % PAGE_TOKENS != 0:
         ring_local_len = ((ring_local_len + PAGE_TOKENS - 1) // PAGE_TOKENS) * PAGE_TOKENS
 
@@ -79,7 +78,7 @@ def draft_kv_layout(
 
     if draft_global_ring_len <= 0 or draft_global_ring_len % PAGE_TOKENS != 0:
         raise ValueError(f"draft_global_ring_len must be a positive multiple of {PAGE_TOKENS}, got {draft_global_ring_len}")
-    ring_global_len = max(int(draft_global_ring_len), ring_local_len)
+    ring_global_len = max(int(draft_global_ring_len), ring_local_len, min_chunk_aligned)
     return DraftKVLayout(
         mode=draft_kv_mode,
         paged_layers=(),

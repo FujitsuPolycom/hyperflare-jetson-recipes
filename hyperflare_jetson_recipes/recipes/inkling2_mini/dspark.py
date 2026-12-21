@@ -168,6 +168,29 @@ def format_tailskip_proposal_confidence(
     return torch.where(offered, clean, torch.where(cut, -1.0, 0.0))
 
 
+def _mix_tap_slices(taps, alpha, layers, eps):
+    # The four full tap tensors already exist. Interleave only the current rows
+    # while keeping all three downstream projections at their original shape.
+    contexts = tuple(torch.empty_like(taps[0]) for _ in layers)
+    for start in range(0, taps[0].size(0), 512):
+        rows = slice(start, start + 512)
+        features = torch.stack([x[rows] for x in taps], dim=1)
+        for i, layer in enumerate(layers):
+            op_dspark_mix_features(
+                features, alpha[i].contiguous(), layer.dflare_norm.contiguous(), contexts[i][rows], float(eps),
+            )
+        del features
+    return contexts
+
+
+def _local_ring_positions(ring_pos, offset, count, ring_len):
+    # A long prefill may wrap the ring several times in one kernel. Give each
+    # slot to its last valid writer and keep the original absolute RoPE position.
+    if ring_pos.numel() <= ring_len:
+        return ring_pos
+    return torch.where(offset >= count - ring_len, ring_pos, -1)
+
+
 class PreparedDSparkContext:
     """Project accepted target taps into all 3 DSpark layers' K4V8 draft KV and update draft_rnn_context."""
 
@@ -211,7 +234,7 @@ class PreparedDSparkContext:
             persistent_copy(kn[list(dl.ring_global_layers)].contiguous()) if dl.ring_global_layers else None
         )
 
-    def __call__(self, auxiliary: torch.Tensor, counts: torch.Tensor, metadata: Metadata) -> None:
+    def __call__(self, auxiliary: torch.Tensor | tuple[torch.Tensor, ...], counts: torch.Tensor, metadata: Metadata) -> None:
         ds = self.ds_weights
         dc = self.dc
         dl = self.draft_kv_layout
@@ -226,15 +249,20 @@ class PreparedDSparkContext:
         cos_buf = ang.cos().contiguous()
         sin_buf = ang.sin().contiguous()
 
+        sliced = isinstance(auxiliary, tuple)
+        tokens = auxiliary[0].size(0) if sliced else auxiliary.size(0)
         d_active_m = (
             metadata.live_counts[:1].to(torch.int32).contiguous()
-            if (auxiliary.shape[0] >= 128 and metadata.lengths.shape[0] == 1)
+            if (tokens >= 128 and metadata.lengths.shape[0] == 1)
             else None
         )
         kv_layers = []
+        contexts = _mix_tap_slices(auxiliary, ds.alpha, ds.layers, eps) if sliced else None
         for i, (lw, proj) in enumerate(zip(ds.layers, self.ctx_kv_ops, strict=True)):
-            ctx_i = mix_features(auxiliary, ds.alpha[i], lw.dflare_norm, eps)
+            ctx_i = contexts[i] if contexts is not None else mix_features(auxiliary, ds.alpha[i], lw.dflare_norm, eps)
             kv_layers.append(proj(ctx_i, d_active_m=d_active_m))
+            del ctx_i
+        del contexts
 
         if dl.paged_layers:
             cols = (positions.clamp_min(0) // PAGE_TOKENS).clamp(max=metadata.token_page_table.shape[1] - 1)
@@ -274,7 +302,7 @@ class PreparedDSparkContext:
                     cos_buf,
                     sin_buf,
                     ring_sr,
-                    ring_pos,
+                    _local_ring_positions(ring_pos, offset, count, dl.ring_local_len),
                     self.pool.draft_local_kv,
                     len(dl.ring_local_layers),
                     dl.ring_local_pages,
@@ -302,8 +330,9 @@ class PreparedDSparkContext:
                     False,
                 )
 
-        indices = (metadata.query_start_loc[:-1].long() + counts.long() - 1).clamp(0, auxiliary.shape[0] - 1)
-        rnn_ctx = mix_features(auxiliary[indices], ds.alpha[-1], ds.recurrent.context_norm, eps)
+        indices = (metadata.query_start_loc[:-1].long() + counts.long() - 1).clamp(0, tokens - 1)
+        last = torch.stack([x[indices] for x in auxiliary], dim=1) if sliced else auxiliary[indices]
+        rnn_ctx = mix_features(last, ds.alpha[-1], ds.recurrent.context_norm, eps)
         save_hidden(rnn_ctx, self.pool.draft_rnn_context, metadata.state_rows, counts > 0)
 
 

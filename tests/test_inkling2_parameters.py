@@ -156,7 +156,7 @@ def test_moe_max_adaptive_tiles_3b_bounds_and_coverage():
     )
 
     E, K_top = 128, 8
-    for M in (256, 384, 512, 640, 768):
+    for M in (256, 384, 512, 640, 768, 2048, 4096):
         T = M * K_top
         max_t16, max_t32, max_t64 = moe_max_adaptive_tiles_3b(M, K_top, E)
 
@@ -170,6 +170,13 @@ def test_moe_max_adaptive_tiles_3b_bounds_and_coverage():
             [M] * K_top,
             [T // E] * E,
         ]
+        if M in (2048, 4096):
+            # All experts end in a 33-row tile, attaining the capacity bound.
+            low = T // E - 31
+            counts = [low] * 66 + [low + 64] * 62
+            assert sum(counts) == T
+            assert max_t64 == sum((c + 63) // 64 for c in counts)
+            distributions.append(counts)
         for counts in distributions:
             counts = (counts + [0] * E)[:E]
             n16 = n32 = n64 = covered = 0
@@ -260,8 +267,10 @@ def test_inkling2_parameters_disk_embed_and_draft_kv_modes(tmp_path):
         ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=opt, defaults=RECIPE.parameters)
         costs = opt.adjust_rank_costs(base_costs, ctx)
         target = 40 * ({2048: 256, 3072: 512, 4096: 512}.get(chunk, chunk) - 128) * 1600
-        draft = (2 * max(0, chunk - 1024) + max(0, chunk - 2048)) * 1600
+        # Only the global draft layer scales with a prefill wider than its ring.
+        draft = max(0, chunk - 2048) * 1600
         assert costs.state_row_bytes == c_ra.state_row_bytes + target + draft
+        assert costs.image_state_row_bytes == costs.state_row_bytes
         assert costs.page_bytes == c_ra.page_bytes
 
     # Verify page_bytes helper matches adjust_rank_costs across all modes.

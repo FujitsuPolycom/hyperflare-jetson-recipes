@@ -48,7 +48,8 @@ def moe_max_adaptive_tiles_3b(M: int, K_top: int, num_experts: int) -> tuple[int
     return (
         max(1, min(num_experts, total)),
         max(1, min(num_experts, total // 17)),
-        max(1, total // 33),
+        # Each expert can leave at most 31 rows unused in one final 64-row tile.
+        max(1, min(total // 33, (total + 31 * num_experts) // 64)),
     )
 
 

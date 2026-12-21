@@ -5382,7 +5382,7 @@ __global__ void b4b10_v6_w13_8w_fused_kernel(
 // The fused path requires N divisible by 128 and launches exactly N / 128 blocks.
 // Both 64-column slabs are live, even in the last block.
 template <int BM, int StaticBpr = 0, int StaticTopK = 0>
-__launch_bounds__(128, 2)
+__launch_bounds__(128, (BM == 64 && StaticBpr == 9 && StaticTopK == 8) ? 3 : 2)
 __global__ void b4b10_v6_slab_w2_bn128_kernel(
     const uint8_t * __restrict__ w2_q26, const uint32_t * __restrict__ w2_scales,
     const uint8_t * __restrict__ q8_tc, const int32_t * __restrict__ sorted_slot_ids,
@@ -5404,8 +5404,12 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
     const int num_wtiles = N >> 6, rb0 = row_blk * 2;
 
     extern __shared__ __align__(16) uint8_t smem_raw[];
-    const size_t q26_slab_b = (size_t)bpr * (B4_CHUNK_U4 * 16);
-    const size_t sc_slab_b  = (size_t)bpr * 128;
+    // Stream two K blocks with the activations on the fixed 64-row path.
+    // The shorter shared slabs leave room for three resident CTAs per SM.
+    constexpr bool stream_k = BM == 64 && StaticBpr == 9 && StaticTopK == 8;
+    const int buffered = stream_k ? 2 : bpr;
+    const size_t q26_slab_b = (size_t)buffered * (B4_CHUNK_U4 * 16);
+    const size_t sc_slab_b  = (size_t)buffered * 128;
     uint8_t  * sm_q26_0 = smem_raw;
     uint8_t  * sm_q26_1 = smem_raw + q26_slab_b;
     uint32_t * sm_sc_0  = reinterpret_cast<uint32_t *>(smem_raw + 2 * q26_slab_b);
@@ -5428,21 +5432,36 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
     const int n_q26_u4 = bpr * B4_CHUNK_U4;
     const uint4 * g0 = reinterpret_cast<const uint4 *>(w2_q26 + chunk0 * (B4_CHUNK_U4 * 16));
     const uint4 * g1 = g0 + n_q26_u4;
-    for (int i = th; i < n_q26_u4; i += THREADS) {
-        cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_0) + i, g0 + i);
-        cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_1) + i, g1 + i);
+    if constexpr (!stream_k) {
+        for (int i = th; i < n_q26_u4; i += THREADS) {
+            cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_0) + i, g0 + i);
+            cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_1) + i, g1 + i);
+        }
     }
     const int n_sc_u4 = bpr * 8;
     const uint4 * gs0 = reinterpret_cast<const uint4 *>(w2_scales + chunk0 * 32);
     const uint4 * gs1 = gs0 + n_sc_u4;
-    for (int i = th; i < n_sc_u4; i += THREADS) {
-        cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_0) + i, gs0 + i);
-        cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_1) + i, gs1 + i);
+    if constexpr (!stream_k) {
+        for (int i = th; i < n_sc_u4; i += THREADS) {
+            cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_0) + i, gs0 + i);
+            cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_1) + i, gs1 + i);
+        }
     }
 
     const uint4 * y_tc_base = reinterpret_cast<const uint4 *>(q8_tc);
     const float2 * y_db_base = reinterpret_cast<const float2 *>(q8_tc + (int64_t)bpr * num_y_rows * 128);
     auto stage_b_w2 = [&]<int ACT_BM>(int st, int kb) {
+        if constexpr (stream_k) {
+            if (th < B4_CHUNK_U4) {
+                cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_0) + st * B4_CHUNK_U4 + th, g0 + kb * B4_CHUNK_U4 + th);
+                cp_async_cg_16(reinterpret_cast<uint4 *>(sm_q26_1) + st * B4_CHUNK_U4 + th, g1 + kb * B4_CHUNK_U4 + th);
+            }
+            const unsigned sc_lane = th;
+            if (sc_lane < 8) {
+                cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_0) + st * 8 + sc_lane, gs0 + kb * 8 + sc_lane);
+                cp_async_cg_16(reinterpret_cast<uint4 *>(sm_sc_1) + st * 8 + sc_lane, gs1 + kb * 8 + sc_lane);
+            }
+        }
         const int64_t kb_y = (int64_t)kb * num_y_rows;
 #pragma unroll
         for (int idx = th; idx < ACT_BM * 8; idx += THREADS) {
@@ -5476,8 +5495,9 @@ __global__ void b4b10_v6_slab_w2_bn128_kernel(
         for (int kb = 0; kb < bpr; ++kb) {
             const int st = kb & 1;
             if (kb + 1 < bpr) stage_b_w2.template operator()<ACT_NT * 8>(st ^ 1, kb + 1);
-            const size_t q_off = (size_t)kb * (B4_CHUNK_U4 * 16);
-            const size_t s_off = (size_t)kb * 32;
+            const size_t block = stream_k ? st : kb;
+            const size_t q_off = block * (B4_CHUNK_U4 * 16);
+            const size_t s_off = block * 32;
             do_1blk_2n<ACT_NT, 0>(
                 sm_q26_0 + q_off, sm_sc_0 + s_off, clane_lo, clane_hi,
                 sm_q26_1 + q_off, sm_sc_1 + s_off, clane_lo, clane_hi,
@@ -5925,7 +5945,8 @@ void moe_ptq1_0_b4b10_prefill_v35_bf16(
                                : v6_moe::b4b10_v6_slab_w2_bn128_kernel<64>;
             auto w2_32 = fixed ? v6_moe::b4b10_v6_slab_w2_bn128_kernel<32, 9, 8>
                                : v6_moe::b4b10_v6_slab_w2_bn128_kernel<32>;
-            w2_64<<<dim3(grid2_128, (unsigned)max_t64), 128, 2 * smem2, stream>>>(
+            const size_t w2_64_bytes = fixed ? 4 * (v34_b4b10::B4_CHUNK_U4 * 16 + 128) : 2 * smem2;
+            w2_64<<<dim3(grid2_128, (unsigned)max_t64), 128, w2_64_bytes, stream>>>(
                 w2_q, w2_s, q8_inter_ptr, s_slots, t64_e, t64_s, t64_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H, am);
             w2_32<<<dim3(grid2_128, (unsigned)max_t32), 128, 2 * smem2, stream>>>(
                 w2_q, w2_s, q8_inter_ptr, s_slots, t32_e, t32_s, t32_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H, am);

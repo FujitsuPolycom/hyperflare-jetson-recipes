@@ -272,14 +272,15 @@ class Inkling2MiniParameters(RecipeParameters):
         if context.root.speculation is not None:
             mode = self.draft_kv_mode
             draft_page_layer_bytes = PAGE_TOKENS * 8 * (64 + 8 + 128)  # 204,800 B per K4V8 DSpark layer
-            ring_local_len = max(1024, ((chunk + PAGE_TOKENS - 1) // PAGE_TOKENS) * PAGE_TOKENS)
+            ring_local_len = 1024
             if mode == "swa_ring":
                 # Move 2 local DSpark layers out of global pages (-409.6 KB/page) into per-row ring (+2*ring_local_len*1600 - 409.6 KB).
                 page_delta = -2 * draft_page_layer_bytes
                 extra_ring_bytes += 2 * ring_local_len * 1600 - 2 * draft_page_layer_bytes
             elif mode == "ring_all":
                 # Move all 3 DSpark layers out of global pages (-614.4 KB/page) into per-row rings.
-                ring_global_len = max(int(self.draft_global_ring_len), ring_local_len)
+                chunk_pages = (chunk + PAGE_TOKENS - 1) // PAGE_TOKENS
+                ring_global_len = max(int(self.draft_global_ring_len), ring_local_len, chunk_pages * PAGE_TOKENS)
                 page_delta = -3 * draft_page_layer_bytes
                 extra_ring_bytes += (2 * ring_local_len + ring_global_len) * 1600 - 3 * draft_page_layer_bytes
         if extra_ring_bytes == 0 and extra_graph_bytes == 0 and page_delta == 0:
@@ -1144,8 +1145,39 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
 
+    # The catalog leaves temporary Python objects and free heap pages in
+    # unified RAM. Reclaim them before the largest eager prefill allocation.
+    if config.prefill_chunk_size >= 4096:
+        release_unused()
     peak_bytes = {}
     warmup_order = sorted(forwards, key=lambda n: signatures[n].kind == "vision", reverse=True)
+    if config.prefill_chunk_size >= 4096:
+        # Warm the largest prefill before the vision workspace fragments the
+        # transient pool. The actual capture order still starts with vision.
+        warmup_order.sort(
+            key=lambda name: signatures[name].kind == "prefill" and signatures[name].token_capacity == config.prefill_chunk_size,
+            reverse=True,
+        )
+    def prime_large_prefill():
+        # Size each segment for three BF16 hidden-state buffers. Separate
+        # segments avoid one very large allocation on unified memory.
+        size = 3 * config.prefill_chunk_size * cfg.hidden
+        blocks = tuple(torch.empty((size,), dtype=torch.bfloat16, device=device) for _ in range(3))
+        del blocks
+
+    if core_storage is not None and config.retain_graphs and config.prefill_chunk_size == 4096:
+        # Both eager prefill passes have their own short-lived pool. Reserve
+        # their working set before smaller allocations fragment it.
+        largest = warmup_order[0]
+        prefill = forwards[largest]
+
+        def warm_prefill():
+            if not torch.cuda.is_current_stream_capturing():
+                prime_large_prefill()
+            return prefill()
+
+        forwards = {**forwards, largest: warm_prefill}
+
     with phase(progress, "Warm up SM87 forwards", total=len(forwards)) as stage:
         with transient_ctx(), torch.cuda.stream(warm):
             for name in warmup_order:
@@ -1174,6 +1206,27 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             reverse=True,
         )
     )
+
+    if config.prefill_chunk_size >= 2048 and capture_order:
+        # Reserve one segment for the measured prefill working set before the
+        # vision arena and smaller decoder buffers start splitting the pool.
+        first = capture_order[0]
+        original = forwards[first]
+        # Include space for the split blocks still live at the MoE output.
+        # The observed allocation sequence needs 70 KiB per prefill row.
+        needed = max(max(peak_bytes.values()), config.prefill_chunk_size * (70 << 10))
+        prime_bytes = ((needed + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
+
+        def first_forward():
+            if torch.cuda.is_current_stream_capturing():
+                if config.prefill_chunk_size == 4096:
+                    prime_large_prefill()
+                else:
+                    arena = torch.empty((prime_bytes,), dtype=torch.uint8, device=device)
+                    del arena
+            return original()
+
+        forwards = {**forwards, first: first_forward}
 
     graphs, compiled = capture_forwards(
         forwards,

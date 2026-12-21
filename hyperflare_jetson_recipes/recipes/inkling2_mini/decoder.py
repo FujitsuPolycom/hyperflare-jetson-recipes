@@ -69,6 +69,16 @@ def _local_slices(tokens, step, starts, lengths, cu_q):
     return tuple(slices)
 
 
+def _gate_slices(tokens, lengths, local_slices):
+    # Message gates never write the attention ring. Pair 256-row slices to reuse
+    # the same projections across more rows without expanding the attention window.
+    if tokens >= 2048 and len(local_slices) * 256 == tokens and tokens % 512 == 0:
+        return tuple(
+            (slice(i, i + 512), (lengths - i).clamp(0, 512)) for i in range(0, tokens, 512)
+        )
+    return tuple((span, live) for span, _, live, _ in local_slices)
+
+
 def _sliced_local_attention(
     cfg, lw, slices, qg, rel, sinks, k, v, cache, positions, requests, state_rows, page_table, qk_scale,
 ):
@@ -163,7 +173,7 @@ class PreparedInkling2MiniDecoder:
         self.capture_target_layers = tuple(int(i) for i in capture_target_layers)
         self.capture_tap_set = frozenset(self.capture_target_layers)
         self._tap_index = {int(v): idx for idx, v in enumerate(self.capture_target_layers)}
-        self.last_auxiliary: torch.Tensor | None = None
+        self.last_auxiliary: torch.Tensor | tuple[torch.Tensor, ...] | None = None
         self.vision_state = vision_state
         self.disk_embed = disk_embed
         self.sequence = sequence
@@ -242,7 +252,7 @@ class PreparedInkling2MiniDecoder:
         streams = self.num_cross_pass_streams
         gates = lw.controllers.q, lw.controllers.k, lw.controllers.v
         outputs = tuple(torch.empty_like(sources[0]) for _ in gates)
-        for span, _, live, _ in slices:
+        for span, live in slices:
             n0, n1, probs = (x[span] for x in cross_pass)
             dests = residual_mix([x[span] for x in sources], lw.attn_query, eps=eps, d_active_m=live)
             if lw.is_local:
@@ -339,6 +349,7 @@ class PreparedInkling2MiniDecoder:
         local_slices = _local_slices(
             T, self.pool.ring_len - cfg.sliding_window, starts_i32, lengths_i32, cu_q_i32,
         ) if is_prefill else ()
+        gate_slices = _gate_slices(T, lengths_i32, local_slices)
         # v3.5/v11: active-row early exit inside static B==1 prefill and TailSkip verify (B>=1) graphs.
         # Metadata.pack packs active verify tokens contiguously into [0 .. live_counts[0]-1] for all B.
         d_active_m = (
@@ -370,9 +381,12 @@ class PreparedInkling2MiniDecoder:
         prelude_blocks: tuple[torch.Tensor, ...] = ()
         prelude_partial: torch.Tensor | None = None
         cross_pass: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        # Each residual update produces a fresh tensor. Keep only the taps already
+        # reached, and pack them after the prefill attention workspace is free.
+        taps = {} if is_prefill and T >= 2048 and self.capture_target_layers else None
         auxiliary = (
             torch.empty((T, len(self.capture_target_layers), H), dtype=torch.bfloat16, device=self.device)
-            if self.capture_target_layers
+            if self.capture_target_layers and taps is None
             else None
         )
         sconv_records: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -413,8 +427,11 @@ class PreparedInkling2MiniDecoder:
 
             tap_idx = self._tap_index.get(visit)
             if tap_idx is not None:
-                assert auxiliary is not None
-                auxiliary[:, tap_idx].copy_(partial)
+                if taps is not None:
+                    taps[visit] = partial
+                else:
+                    assert auxiliary is not None
+                    auxiliary[:, tap_idx].copy_(partial)
 
             pl = self.physical_layers[phys]
             lw = pl.w
@@ -433,10 +450,10 @@ class PreparedInkling2MiniDecoder:
                         q_in, k_in, v_in = streams
                     del streams
                 shared_qkv = local
-            elif local_slices and cfg.loop.gate_rank == 64:
+            elif gate_slices and cfg.loop.gate_rank == 64:
                 assert cross_pass is not None and lw.controllers is not None
                 q_in, k_in, v_in = self._sliced_message_gates(
-                    [*blocks, partial], lw, cross_pass, 4 * (phys - cfg.loop.core_start), local_slices,
+                    [*blocks, partial], lw, cross_pass, 4 * (phys - cfg.loop.core_start), gate_slices,
                 )
                 shared_qkv = False
             else:
@@ -725,7 +742,13 @@ class PreparedInkling2MiniDecoder:
             normalized = torch.where((positions_i64 >= 0)[:, None], normalized, 0)
         del blocks, partial
         final_tap_idx = self._tap_index.get(len(cfg.visits))
-        if final_tap_idx is not None:
+        if taps is not None:
+            taps[len(cfg.visits)] = normalized
+            ordered = tuple(taps[i] for i in self.capture_target_layers)
+            auxiliary = ordered if T >= 4096 else torch.stack(ordered, dim=1)
+            del ordered
+            del taps
+        elif final_tap_idx is not None:
             assert auxiliary is not None
             auxiliary[:, final_tap_idx].copy_(normalized)
         self.last_auxiliary = auxiliary

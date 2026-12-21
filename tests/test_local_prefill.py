@@ -81,6 +81,28 @@ def test_local_prefill_single_slice_and_invalid_geometry():
             decoder._local_slices(tokens, step, None, torch.ones(rows), None)
 
 
+@pytest.mark.parametrize("count", [1025, 4096])
+def test_draft_taps_preserve_token_and_feature_order(monkeypatch, count):
+    from hyperflare_jetson_recipes.recipes.inkling2_mini import dspark
+
+    taps = tuple((torch.arange(count)[:, None] % 71 + i * 9).expand(-1, 64).contiguous().bfloat16() for i in range(4))
+    layers = tuple(SimpleNamespace(dflare_norm=torch.arange(64) + i) for i in range(3))
+    alpha = torch.arange(12).view(3, 4)
+    rows = []
+
+    def mix(features, weights, norm, out, eps):
+        rows.append(features.size(0))
+        assert features.is_contiguous() and out.is_contiguous() and features.shape[1:] == (4, 64)
+        out.copy_((features.float() * weights[None, :, None]).sum(1) + norm)
+
+    monkeypatch.setattr(dspark, "op_dspark_mix_features", mix)
+    actual = dspark._mix_tap_slices(taps, alpha, layers, 1e-6)
+    assert max(rows) == 512 and sum(rows) == 3 * count
+    for i, result in enumerate(actual):
+        expected = sum(t.float() * a for t, a in zip(taps, alpha[i])) + layers[i].dflare_norm
+        assert torch.equal(result, expected.bfloat16())
+
+
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("width", [256, 512])
 def test_sliced_message_gate_streams(monkeypatch, local, width):
@@ -127,8 +149,11 @@ def test_sliced_message_gate_streams(monkeypatch, local, width):
     monkeypatch.setattr(decoder, "op_gate_mix_rmsnorm", mix)
     monkeypatch.setattr(decoder, "op_gate_mix_rmsnorm_3x", mix3)
     slices = decoder._local_slices(t, width, torch.tensor([0]), torch.tensor([count]), torch.tensor([0, count]))
-    outputs = net._sliced_message_gates([x], layer, (x, -x, probs), 8, slices)
-    expected = [256, 256, 256, 256, 11, 0, 0, 0] if width == 256 else [512, 512, 11, 0]
+    gates_by_row = decoder._gate_slices(t, torch.tensor([count]), slices)
+    assert len(slices) == t // width and len(gates_by_row) == 4
+    width = 512
+    outputs = net._sliced_message_gates([x], layer, (x, -x, probs), 8, gates_by_row)
+    expected = [512, 512, 11, 0]
     assert lengths == expected and len(outputs) == 3
     for i, out in enumerate(outputs):
         assert out.dtype == torch.bfloat16 and torch.equal(out[:count], x[:count] + 9 + (2 if local else 3) * i)
