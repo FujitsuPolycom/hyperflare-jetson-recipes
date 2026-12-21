@@ -23,7 +23,6 @@ from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIEL
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
-from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_stream, capture_forwards
 from ignition.preparation.disposable import storage_ranges
@@ -54,14 +53,10 @@ from .contract import PATCH_CAPACITIES, prepare as prepare_contract
 from .decoder import PreparedBonsai9BDecoder
 from .dflash2 import PreparedDFlash2Context, PreparedDFlash2Prefill, PreparedDFlash2Round
 from .pool import ContinuationPool, continuation_layout, page_bytes
+from .recipe import TernaryBonsai9BParameters
 from .tokenizer_export import materialize_bonsai9b_frontend_assets
 from .vision import FEATURES, PATCHES, PreparedBonsai9BVision, PreparedVisionGeneration, VisionInputs
-from .weights import Bonsai9BWeights
-
-
-@dataclass(frozen=True)
-class TernaryBonsai9BParameters(RecipeParameters):
-    """Preparation parameters for Ternary Bonsai 2 9B on Jetson SM87."""
+from .weights import Bonsai9BWeights, tied_output_aliases
 
 
 def _default_parameters() -> TernaryBonsai9BParameters:
@@ -80,6 +75,7 @@ class PreparationConfig(BasePreparationConfig):
     hub_cache: Path | None = None
     mmproj_path: Path | None = None
     dflash_path: Path | None = None
+    prefer_quant: str | None = None
 
     @property
     def dflash(self) -> bool:
@@ -106,6 +102,28 @@ class PreparationConfig(BasePreparationConfig):
         return max((w for _, w in self.speculative_shapes), default=1) if self.dflash else 1
 
 
+def _tune_or_finalize_session(
+    session,
+    *,
+    autotune_effort: str,
+    show_progress: bool,
+    console=None,
+):
+    """Run recorded kernel autotuning, or finalize bindings when no b12x requests were declared."""
+    if getattr(session, "_recorded_requests", None):
+        return session.tune(show_progress=show_progress, console=console)
+    for callback in getattr(session, "_finalizers", ()):
+        callback()
+    session.synchronize()
+    session._tune_status = "ready"
+    return {
+        "workload_schema": "ternary_bonsai_9b",
+        "autotune_effort": autotune_effort,
+        "requests": 0,
+        "selections": [],
+    }
+
+
 @with_autotune_effort
 @torch.no_grad()
 def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=None):
@@ -127,7 +145,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     # Route loading/calibration temporaries through core_storage.transient(). Trunk and DFlash2
     # repacking stay on default stream 0 (strictly ordered with DeviceRegion.grow()'s stream-0 memset);
     # vision GPTQ cuBLAS/Cholesky calibration runs on warm above EXTERNAL_FLOOR.
-    with phase(progress, "Load Ternary Bonsai 2 9B GGUF weights"), transient_ctx():
+    with phase(progress, "Load Ternary Bonsai 2 GGUF weights"), transient_ctx():
         weights = Bonsai9BWeights.load(
             snapshot,
             device,
@@ -136,6 +154,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             mmproj_path=config.mmproj_path,
             dflash_path=config.dflash_path,
             vision_stream=warm,
+            prefer_quant=config.prefer_quant,
         )
         torch.cuda.synchronize(device)
     cfg: Bonsai9BConfig = weights.config
@@ -392,7 +411,12 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 add(f"speculative{b}x{w}", op, "speculative", b, w, spec_inputs, enabled=True)
 
     with phase(progress, "Prepare and tune kernels") as stage:
-        tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        tuning = _tune_or_finalize_session(
+            session,
+            autotune_effort=config.autotune_effort,
+            show_progress=progress is not None,
+            console=stage.console,
+        )
 
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -458,7 +482,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     torch.cuda.synchronize(device)
     release_unused()
 
-    assets_dir = cfg.gguf_path.parent / ".bonsai9b-frontend-assets"
+    assets_subdir = ".bonsai4b-frontend-assets" if cfg.hadamard_block_size == 512 else ".bonsai9b-frontend-assets"
+    assets_dir = cfg.gguf_path.parent / assets_subdir
     _, assets = materialize_bonsai9b_frontend_assets(cfg, assets_dir, vision=vision_enabled)
     eos_ids = [cfg.eos_token_id]
     if cfg.bos_token_id != cfg.eos_token_id:
@@ -540,12 +565,14 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         rebuild_components.append("vision")
     if dflash_enabled:
         rebuild_components.append("dflash")
+    rebuild_aliases = tied_output_aliases(weights)
 
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,
             components=tuple(rebuild_components),
             layers=("layers",),
+            aliases=rebuild_aliases,
         ),
         device=config.device,
         graphs=graphs,

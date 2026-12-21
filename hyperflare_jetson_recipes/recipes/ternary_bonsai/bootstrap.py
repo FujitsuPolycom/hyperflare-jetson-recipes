@@ -15,7 +15,6 @@ import torch
 
 from ignition.components.capacity import (
     batch_capacities,
-    prefill_capacities,
     request_capacity,
     speculative_shapes,
     speculative_token_capacity,
@@ -24,7 +23,6 @@ from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIEL
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
-from ignition.parameters import RecipeParameters
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_stream, capture_forwards
 from ignition.preparation.disposable import storage_ranges
@@ -39,7 +37,6 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from hyperflare_jetson_recipes.components.fa2_sm87 import FA2SM87Workspace
-from hyperflare_jetson_recipes.components.gated_delta_sm87 import GDNSpecRecords
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
 from hyperflare_jetson_recipes.components.runtime_helpers import (
     BatchInputs,
@@ -56,14 +53,10 @@ from .contract import prepare as prepare_contract
 from .decoder import DecoderScratch, PreparedBonsaiDecoder
 from .mtp import PreparedBonsaiMTP, PreparedSpeculativePrefill, PreparedSpeculativeRound
 from .pool import ContinuationPool, continuation_layout, page_bytes
+from .recipe import TernaryBonsaiParameters
 from .tokenizer_export import materialize_bonsai_frontend_assets
 from .vision import FEATURES, PATCHES, PATCH_CAPACITIES, PreparedBonsaiVision, PreparedVisionGeneration, VisionInputs
 from .weights import BonsaiWeights
-
-
-@dataclass(frozen=True)
-class TernaryBonsaiParameters(RecipeParameters):
-    """Preparation parameters for Ternary Bonsai 2.5 27B on Jetson SM87."""
 
 
 def _default_parameters() -> TernaryBonsaiParameters:

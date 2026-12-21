@@ -12,6 +12,13 @@ import torch
 import torch.nn.functional as F
 from torch.utils.cpp_extension import load as load_cpp_extension
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - CPU-only hosts without Triton
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+
 from ignition.preparation.persistent import persistent_empty
 
 from .ptq1_0_linear import PTQ1Workspace
@@ -64,6 +71,88 @@ def op_vit_rope_pad_72_to_128_bf16(
     apply_rope: bool,
 ) -> None:
     _vit_q2q4_ext().vit_rope_pad_72_to_128_bf16(src, bias, cos_buf, sin_buf, dst_pad, apply_rope)
+
+
+if triton is not None:
+
+    @triton.jit
+    def _vit_rope_pad_to_128_bf16_kernel(
+        src_ptr,
+        bias_ptr,
+        cos_ptr,
+        sin_ptr,
+        dst_ptr,
+        H: tl.constexpr,
+        D: tl.constexpr,
+        APPLY_ROPE: tl.constexpr,
+    ):
+        n = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
+        HALF: tl.constexpr = D // 2
+        d = tl.arange(0, 128)
+        in_d = d < D
+        hd_off = h * D
+        row_off = n * (H * D) + hd_off
+        v = tl.load(src_ptr + row_off + d, mask=in_d, other=0.0).to(tl.float32)
+        b = tl.load(bias_ptr + hd_off + d, mask=in_d, other=0.0).to(tl.float32)
+        v = v + b
+        if APPLY_ROPE:
+            mate = tl.where(d < HALF, d + HALF, d - HALF)
+            vm = tl.load(src_ptr + row_off + mate, mask=in_d, other=0.0).to(tl.float32)
+            bm = tl.load(bias_ptr + hd_off + mate, mask=in_d, other=0.0).to(tl.float32)
+            vm = vm + bm
+            c = tl.load(cos_ptr + n * D + d, mask=in_d, other=0.0).to(tl.float32)
+            s = tl.load(sin_ptr + n * D + d, mask=in_d, other=0.0).to(tl.float32)
+            v = tl.where(d < HALF, v * c - vm * s, v * c + vm * s)
+        v = tl.where(in_d, v, 0.0)
+        tl.store(dst_ptr + (n * H + h) * 128 + d, v.to(tl.bfloat16))
+
+
+def vit_rope_pad_to_128_bf16(
+    src: torch.Tensor,
+    bias: torch.Tensor,
+    cos_buf: torch.Tensor,
+    sin_buf: torch.Tensor,
+    dst_pad: torch.Tensor,
+    head_dim: int,
+    apply_rope: bool,
+) -> None:
+    """Fused ViT bias + 2D RoPE + head_dim -> 128 zero-padding (0 B temporary buffer)."""
+    if head_dim <= 0 or head_dim > 128 or (head_dim % 2) != 0:
+        raise ValueError(f"ViT head_dim must be an even integer in (0, 128], got {head_dim}")
+    N = int(src.shape[0])
+    H = int(dst_pad.shape[1])
+    if src.shape != (N, H * head_dim) or dst_pad.shape != (N, H, 128):
+        raise ValueError(
+            f"Mismatched ViT RoPE pad shapes: src={tuple(src.shape)}, dst_pad={tuple(dst_pad.shape)}, head_dim={head_dim}"
+        )
+    if src.device.type != "cuda":
+        dst_pad.zero_()
+        v = (src.reshape(N, H, head_dim).float() + bias.reshape(1, H, head_dim).float())
+        if apply_rope:
+            half = head_dim // 2
+            rot = torch.cat((-v[..., half:], v[..., :half]), dim=-1)
+            c = cos_buf.float().unsqueeze(1)
+            s = sin_buf.float().unsqueeze(1)
+            v = v * c + rot * s
+        dst_pad[:, :, :head_dim].copy_(v.to(torch.bfloat16))
+        return
+    if head_dim == 72:
+        op_vit_rope_pad_72_to_128_bf16(src, bias, cos_buf, sin_buf, dst_pad, apply_rope)
+        return
+    if not dst_pad.is_contiguous():
+        raise ValueError("vit_rope_pad_to_128_bf16 requires contiguous dst_pad on CUDA")
+    torch.library.wrap_triton(_vit_rope_pad_to_128_bf16_kernel)[(N, H)](
+        src.contiguous(),
+        bias.contiguous(),
+        cos_buf.contiguous(),
+        sin_buf.contiguous(),
+        dst_pad,
+        H=H,
+        D=head_dim,
+        APPLY_ROPE=bool(apply_rope),
+        num_warps=4,
+    )
 
 
 @dataclass

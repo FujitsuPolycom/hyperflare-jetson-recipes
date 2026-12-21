@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Load Ternary Bonsai 2 9B weights: aligned PQ2_0 trunk + Q2/Q4 GPTQ ViT + Q8_0 DFlash2."""
+"""Load Ternary Bonsai 2 4B/9B weights: PTQ1_0 or PQ2_0 trunk + Q2/Q4 GPTQ ViT + Q4_0 DFlash2."""
 
 from __future__ import annotations
 
@@ -13,16 +13,31 @@ import torch
 from ignition.preparation.persistent import active_core_storage, persistent_copy
 
 from hyperflare_jetson_recipes.components.pq2_q8_linear import (
+    quantize_q4_0_from_dense_persistent,
     quantize_q4_0_from_q8_0_persistent,
     repack_pq2_0_persistent,
 )
 from hyperflare_jetson_recipes.gguf_reader import (
+    GGML_TYPE_BF16,
+    GGML_TYPE_F16,
+    GGML_TYPE_F32,
     GGML_TYPE_PQ2_0,
+    GGML_TYPE_PTQ1_0,
     GGML_TYPE_Q8_0,
     GGUFReader,
 )
 from .config import Bonsai9BConfig
 from .vision import Bonsai9BVisionWeights, load_vision_weights_q2q4_gptq
+
+
+@dataclass
+class PTQ1Weight:
+    name: str
+    data: torch.Tensor     # persistent uint8 [N * (K // 128) * 28]
+    out_features: int
+    in_features: int
+    hadamard: bool = False
+    gdn_v_grouped: bool = False
 
 
 @dataclass
@@ -34,6 +49,9 @@ class PQ2Weight:
     in_features: int
     hadamard: bool = False
     gdn_v_grouped: bool = False
+
+
+TrunkWeight = PQ2Weight | PTQ1Weight
 
 
 @dataclass
@@ -58,68 +76,69 @@ class Q8G128Weight:
 class Bonsai9BLayerWeights:
     index: int
     kind: str  # "linear_attention" or "full_attention"
-    attn_norm: torch.Tensor          # F32 [4096]
-    post_attn_norm: torch.Tensor     # F32 [4096]
-    ffn_up_gate: PQ2Weight           # row-interleaved [2*12288, 4096]
-    ffn_down: PQ2Weight              # [4096, 12288]
+    attn_norm: torch.Tensor          # F32 [hidden]
+    post_attn_norm: torch.Tensor     # F32 [hidden]
+    ffn_up_gate: TrunkWeight         # row-interleaved [2*intermediate, hidden]
+    ffn_down: TrunkWeight            # [hidden, intermediate]
     # Full attention
-    attn_qkv_packed: PQ2Weight | None = None
-    attn_output: PQ2Weight | None = None
+    attn_qkv_packed: TrunkWeight | None = None
+    attn_output: TrunkWeight | None = None
     attn_q_norm: torch.Tensor | None = None
     attn_k_norm: torch.Tensor | None = None
     # Linear attention (GDN)
-    attn_qkvz_packed: PQ2Weight | None = None
-    ssm_out: PQ2Weight | None = None
-    ssm_alpha_beta: Q8G128Weight | None = None  # Q8_G128 [64, 4096]
-    ssm_a: torch.Tensor | None = None           # F32 [32]
-    ssm_dt_bias: torch.Tensor | None = None     # F32 [32]
-    ssm_conv1d: torch.Tensor | None = None      # F32 [8192, 4]
+    attn_qkvz_packed: TrunkWeight | None = None
+    ssm_out: TrunkWeight | None = None
+    ssm_alpha_beta: Q8G128Weight | None = None  # Q8_G128 [2*Hv, hidden]
+    ssm_a: torch.Tensor | None = None           # F32 [Hv]
+    ssm_dt_bias: torch.Tensor | None = None     # F32 [Hv]
+    ssm_conv1d: torch.Tensor | None = None      # F32 [conv_channels, 4]
     ssm_norm: torch.Tensor | None = None        # F32 [128]
 
 
 @dataclass
 class DFlashLayerWeights:
     index: int
-    attn_norm: torch.Tensor          # F32 [4096]
-    attn_conv_proj: Q4Weight         # [1024, 4096]
-    attn_conv_base: torch.Tensor     # BF16 [2, 2, 4096]
-    attn_qkv_packed: Q4Weight        # [6144, 4096]
+    attn_norm: torch.Tensor          # F32 [hidden]
+    attn_conv_proj: Q4Weight         # [4*(hidden//16), hidden]
+    attn_conv_base: torch.Tensor     # BF16 [2, 2, hidden]
+    attn_qkv_packed: Q4Weight        # [(Hq+2*Hkv)*128, hidden]
     attn_q_norm: torch.Tensor        # F32 [128]
     attn_k_norm: torch.Tensor        # F32 [128]
-    attn_output: Q4Weight            # [4096, 4096]
-    ffn_norm: torch.Tensor           # F32 [4096]
-    ffn_conv_proj: Q4Weight          # [1024, 4096]
-    ffn_conv_base: torch.Tensor      # BF16 [2, 2, 4096]
-    ffn_up_gate: Q4Weight            # row-interleaved [2*12288, 4096]
-    ffn_down: Q4Weight               # [4096, 12288]
+    attn_output: Q4Weight            # [hidden, Hq*128]
+    ffn_norm: torch.Tensor           # F32 [hidden]
+    ffn_conv_proj: Q4Weight          # [4*(hidden//16), hidden]
+    ffn_conv_base: torch.Tensor      # BF16 [2, 2, hidden]
+    ffn_up_gate: Q4Weight            # row-interleaved [2*intermediate, hidden]
+    ffn_down: Q4Weight               # [hidden, intermediate]
 
 
 @dataclass
 class Bonsai9BDFlashWeights:
-    fc: Q4Weight                         # [4096, 32768]
-    enc_output_norm: torch.Tensor        # F32 [4096]
-    output_norm: torch.Tensor            # F32 [4096]
-    context_kv_packed: Q4Weight          # [6 * 2 * 1024, 4096] = [12288, 4096]
-    context_k_norms: torch.Tensor        # F32 [6, 128]
+    fc: Q4Weight                         # [hidden, num_taps*hidden]
+    enc_output_norm: torch.Tensor        # F32 [hidden]
+    output_norm: torch.Tensor            # F32 [hidden]
+    context_kv_packed: Q4Weight          # [num_layers * 2 * (Hkv*128), hidden]
+    context_k_norms: torch.Tensor        # F32 [num_layers, 128]
     layers: tuple[DFlashLayerWeights, ...]
-    selector_hidden: Q4Weight            # [256, 4096]
-    selector_predecessor: Q4Weight       # [248320, 256]
-    selector_successor: Q4Weight         # [248320, 256]
+    selector_hidden: Q4Weight            # [selector_rank, hidden]
+    selector_predecessor: Q4Weight       # [vocab, selector_rank]
+    selector_successor: Q4Weight         # [vocab, selector_rank]
     allocated_bytes: int
 
 
 @dataclass
 class Bonsai9BWeights:
     config: Bonsai9BConfig
-    token_embd: PQ2Weight
+    token_embd: TrunkWeight
     token_embd_inverse_hadamard: bool
     output_norm: torch.Tensor
-    output_head: PQ2Weight
+    output_head: TrunkWeight
     hadamard_signs: dict[int, torch.Tensor]
     layers: tuple[Bonsai9BLayerWeights, ...]
     allocated_bytes: int
     vision: Bonsai9BVisionWeights | None = None
     dflash: Bonsai9BDFlashWeights | None = None
+    output_head_tied: bool = False
 
     @classmethod
     def load(
@@ -132,6 +151,7 @@ class Bonsai9BWeights:
         mmproj_path: str | Path | None = None,
         dflash_path: str | Path | None = None,
         vision_stream: torch.cuda.Stream | None = None,
+        prefer_quant: str | None = None,
     ) -> Bonsai9BWeights:
         config = Bonsai9BConfig.load(
             snapshot,
@@ -139,6 +159,7 @@ class Bonsai9BWeights:
             dflash=load_dflash,
             mmproj_path=mmproj_path,
             dflash_path=dflash_path,
+            prefer_quant=prefer_quant,
         )
         total_bytes = 0
 
@@ -153,6 +174,66 @@ class Bonsai9BWeights:
             arr = np.array(mv, dtype=np.uint8, copy=True)
             del mv
             return torch.from_numpy(arr)
+
+        def load_ptq1(r: GGUFReader, name: str, *, hadamard_set: set[str], gdn_v_grouped: bool = False) -> PTQ1Weight:
+            info = r.tensors[name]
+            if info.ggml_type != GGML_TYPE_PTQ1_0:
+                raise ValueError(f"Expected PTQ1_0 for {name}, got ggml_type={info.ggml_type}")
+            out_f, in_f = int(info.shape[0]), int(info.shape[1])
+            data = move_persistent(read_raw_u8(r, name))
+            return PTQ1Weight(
+                name=name,
+                data=data,
+                out_features=out_f,
+                in_features=in_f,
+                hadamard=(name in hadamard_set),
+                gdn_v_grouped=gdn_v_grouped,
+            )
+
+        def load_ptq1_packed(
+            r: GGUFReader, names: tuple[str, ...], packed_name: str, *, hadamard_set: set[str], interleave: bool = False
+        ) -> PTQ1Weight:
+            raw_parts = []
+            out_dims = []
+            in_f = None
+            had_flags = []
+            for n in names:
+                info = r.tensors[n]
+                if info.ggml_type != GGML_TYPE_PTQ1_0:
+                    raise ValueError(f"Expected PTQ1_0 for {n}, got ggml_type={info.ggml_type}")
+                n_out, n_in = int(info.shape[0]), int(info.shape[1])
+                if in_f is None:
+                    in_f = n_in
+                elif in_f != n_in:
+                    raise ValueError(f"Mismatched in_features for {names}")
+                had_flags.append(n in hadamard_set)
+                out_dims.append(n_out)
+                raw_parts.append(read_raw_u8(r, n))
+            if len(set(had_flags)) != 1:
+                raise ValueError(f"Mismatched hadamard flag across packed PTQ1_0 tensors {names}")
+            assert in_f is not None
+            row_bytes = (in_f // 128) * 28
+            if interleave:
+                if len(raw_parts) != 2 or out_dims[0] != out_dims[1]:
+                    raise ValueError(f"interleave requires 2 equal-height matrices, got {out_dims}")
+                p0 = raw_parts[0].view(out_dims[0], row_bytes)
+                p1 = raw_parts[1].view(out_dims[1], row_bytes)
+                raw_cat = torch.stack((p0, p1), dim=1).reshape(-1).contiguous()
+                out_features = out_dims[0]
+            else:
+                raw_cat = torch.cat(raw_parts, dim=0)
+                out_features = sum(out_dims)
+            del raw_parts
+            data = move_persistent(raw_cat)
+            del raw_cat
+            return PTQ1Weight(
+                name=packed_name,
+                data=data,
+                out_features=out_features,
+                in_features=in_f,
+                hadamard=had_flags[0],
+                gdn_v_grouped=False,
+            )
 
         def load_pq2(r: GGUFReader, name: str, *, hadamard_set: set[str], gdn_v_grouped: bool = False) -> PQ2Weight:
             nonlocal total_bytes
@@ -181,7 +262,7 @@ class Bonsai9BWeights:
             raw_parts = []
             out_dims = []
             in_f = None
-            had = all(n in hadamard_set for n in names)
+            had_flags = []
             for n in names:
                 info = r.tensors[n]
                 if info.ggml_type != GGML_TYPE_PQ2_0:
@@ -191,8 +272,11 @@ class Bonsai9BWeights:
                     in_f = n_in
                 elif in_f != n_in:
                     raise ValueError(f"Mismatched in_features for {names}")
+                had_flags.append(n in hadamard_set)
                 out_dims.append(n_out)
                 raw_parts.append(read_raw_u8(r, n))
+            if len(set(had_flags)) != 1:
+                raise ValueError(f"Mismatched hadamard flag across packed PQ2_0 tensors {names}")
             assert in_f is not None
             row_bytes = (in_f // 128) * 34
             if interleave:
@@ -215,7 +299,7 @@ class Bonsai9BWeights:
                 scales=scales,
                 out_features=out_dims[0] if interleave else total_out,
                 in_features=in_f,
-                hadamard=had,
+                hadamard=had_flags[0],
                 gdn_v_grouped=False,
             )
 
@@ -223,6 +307,15 @@ class Bonsai9BWeights:
             m = r.metadata
             hadamard_weights = set(m.get("prism.hadamard.weight_names", ()))
             inverse_weights = set(m.get("prism.hadamard.inverse_weight_names", ()))
+            emb_type = r.tensors["token_embd.weight"].ggml_type
+            if emb_type == GGML_TYPE_PTQ1_0:
+                load_w = load_ptq1
+                load_w_packed = load_ptq1_packed
+            elif emb_type == GGML_TYPE_PQ2_0:
+                load_w = load_pq2
+                load_w_packed = load_pq2_packed
+            else:
+                raise ValueError(f"Unsupported trunk token_embd.weight ggml_type={emb_type}")
 
             signs_by_width: dict[int, torch.Tensor] = {}
             if m.get("prism.hadamard.sign_mode") == "explicit":
@@ -235,33 +328,56 @@ class Bonsai9BWeights:
                     signs_by_width[wi] = move_persistent(vec)
                     off += wi
 
-            token_embd = load_pq2(r, "token_embd.weight", hadamard_set=hadamard_weights)
+            token_embd = load_w(r, "token_embd.weight", hadamard_set=hadamard_weights)
             token_embd_inv = "token_embd.weight" in inverse_weights
             output_norm = move_persistent(r.read_tensor("output_norm.weight").float())
-            output_head = load_pq2(r, "output.weight", hadamard_set=hadamard_weights)
+            if "output.weight" in r.tensors:
+                output_head = load_w(r, "output.weight", hadamard_set=hadamard_weights)
+                output_head_tied = False
+            else:
+                if not config.tied_output:
+                    raise ValueError("Trunk GGUF omits output.weight without prism.hadamard.tied_output=True")
+                output_head_tied = True
+                if isinstance(token_embd, PTQ1Weight):
+                    output_head = PTQ1Weight(
+                        name="output.weight",
+                        data=token_embd.data,
+                        out_features=token_embd.out_features,
+                        in_features=token_embd.in_features,
+                        hadamard=token_embd_inv,
+                    )
+                else:
+                    output_head = PQ2Weight(
+                        name="output.weight",
+                        qs=token_embd.qs,
+                        scales=token_embd.scales,
+                        out_features=token_embd.out_features,
+                        in_features=token_embd.in_features,
+                        hadamard=token_embd_inv,
+                    )
 
             layers: list[Bonsai9BLayerWeights] = []
             for idx, kind in enumerate(config.layers):
                 p = f"blk.{idx}."
                 attn_norm = move_persistent(r.read_tensor(p + "attn_norm.weight").float())
                 post_attn_norm = move_persistent(r.read_tensor(p + "post_attention_norm.weight").float())
-                ffn_up_gate = load_pq2_packed(
+                ffn_up_gate = load_w_packed(
                     r,
                     (p + "ffn_up.weight", p + "ffn_gate.weight"),
                     p + "ffn_up_gate",
                     hadamard_set=hadamard_weights,
                     interleave=True,
                 )
-                ffn_down = load_pq2(r, p + "ffn_down.weight", hadamard_set=hadamard_weights)
+                ffn_down = load_w(r, p + "ffn_down.weight", hadamard_set=hadamard_weights)
 
                 if kind == "full_attention":
-                    attn_qkv = load_pq2_packed(
+                    attn_qkv = load_w_packed(
                         r,
                         (p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"),
                         p + "attn_qkv_packed",
                         hadamard_set=hadamard_weights,
                     )
-                    attn_output = load_pq2(r, p + "attn_output.weight", hadamard_set=hadamard_weights)
+                    attn_output = load_w(r, p + "attn_output.weight", hadamard_set=hadamard_weights)
                     attn_q_norm = move_persistent(r.read_tensor(p + "attn_q_norm.weight").float())
                     attn_k_norm = move_persistent(r.read_tensor(p + "attn_k_norm.weight").float())
                     layers.append(
@@ -279,13 +395,13 @@ class Bonsai9BWeights:
                         )
                     )
                 else:
-                    attn_qkvz = load_pq2_packed(
+                    attn_qkvz = load_w_packed(
                         r,
                         (p + "attn_qkv.weight", p + "attn_gate.weight"),
                         p + "attn_qkvz_packed",
                         hadamard_set=hadamard_weights,
                     )
-                    ssm_out = load_pq2(
+                    ssm_out = load_w(
                         r,
                         p + "ssm_out.weight",
                         hadamard_set=hadamard_weights,
@@ -328,7 +444,8 @@ class Bonsai9BWeights:
                         )
                     )
 
-        torch.cuda.empty_cache()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         storage = active_core_storage()
         if storage is not None:
             storage.seal_low_window()
@@ -336,7 +453,7 @@ class Bonsai9BWeights:
         vision_weights = None
         if load_vision:
             assert config.vision is not None
-            if vision_stream is not None:
+            if vision_stream is not None and device.type == "cuda":
                 with torch.cuda.stream(vision_stream):
                     vision_weights = load_vision_weights_q2q4_gptq(config.vision, device)
                 vision_stream.synchronize()
@@ -361,7 +478,20 @@ class Bonsai9BWeights:
             allocated_bytes=total_bytes,
             vision=vision_weights,
             dflash=dflash_weights,
+            output_head_tied=output_head_tied,
         )
+
+
+def tied_output_aliases(weights) -> tuple[tuple[str, str], ...]:
+    """Return Heliopause declare_weights alias pairs when output_head shares token_embd storage."""
+    if not getattr(weights, "output_head_tied", False):
+        return ()
+    if isinstance(weights.output_head, PTQ1Weight):
+        return (("weights.output_head.data", "weights.token_embd.data"),)
+    return (
+        ("weights.output_head.qs", "weights.token_embd.qs"),
+        ("weights.output_head.scales", "weights.token_embd.scales"),
+    )
 
 
 def _read_raw_u8(r: GGUFReader, name: str) -> torch.Tensor:
@@ -371,14 +501,22 @@ def _read_raw_u8(r: GGUFReader, name: str) -> torch.Tensor:
     return torch.from_numpy(arr)
 
 
+_DENSE_DFLASH_TYPES = (GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32)
+
+
 def _load_q4_weight(r: GGUFReader, name: str, device: torch.device) -> tuple[Q4Weight, int]:
     info = r.tensors[name]
-    if info.ggml_type != GGML_TYPE_Q8_0:
-        raise ValueError(f"Expected Q8_0 for {name}, got ggml_type={info.ggml_type}")
     out_f, in_f = int(info.shape[0]), int(info.shape[1])
-    raw = _read_raw_u8(r, name).to(device=device)
-    qs, scales = quantize_q4_0_from_q8_0_persistent(raw, out_f, in_f)
-    del raw
+    if info.ggml_type == GGML_TYPE_Q8_0 and device.type == "cuda":
+        raw = _read_raw_u8(r, name).to(device=device)
+        qs, scales = quantize_q4_0_from_q8_0_persistent(raw, out_f, in_f)
+        del raw
+    elif info.ggml_type in (*_DENSE_DFLASH_TYPES, GGML_TYPE_Q8_0):
+        w_bf16 = r.read_tensor(name, dtype=torch.bfloat16)
+        qs, scales = quantize_q4_0_from_dense_persistent(w_bf16, device)
+        del w_bf16
+    else:
+        raise ValueError(f"Expected Q8_0/BF16/F16/F32 for {name}, got ggml_type={info.ggml_type}")
     nbytes = qs.nbytes + scales.nbytes
     return Q4Weight(name=name, qs=qs, scales=scales, out_features=out_f, in_features=in_f), nbytes
 
@@ -391,41 +529,67 @@ def _load_q4_packed(
     *,
     interleave: bool = False,
 ) -> tuple[Q4Weight, int]:
-    raw_parts = []
-    out_dims = []
-    in_f = None
-    for n in names:
-        info = r.tensors[n]
-        if info.ggml_type != GGML_TYPE_Q8_0:
-            raise ValueError(f"Expected Q8_0 for {n}, got ggml_type={info.ggml_type}")
-        n_out, n_in = int(info.shape[0]), int(info.shape[1])
-        if in_f is None:
-            in_f = n_in
-        elif in_f != n_in:
-            raise ValueError(f"Mismatched in_features for {names}")
-        out_dims.append(n_out)
-        raw_parts.append(_read_raw_u8(r, n))
-    assert in_f is not None
-    row_bytes = (in_f // 32) * 34
-    if interleave:
-        if len(raw_parts) != 2 or out_dims[0] != out_dims[1]:
-            raise ValueError(f"interleave requires 2 equal-height matrices, got {out_dims}")
-        p0 = raw_parts[0].view(out_dims[0], row_bytes)
-        p1 = raw_parts[1].view(out_dims[1], row_bytes)
-        raw_cat = torch.stack((p0, p1), dim=1).reshape(-1).to(device=device)
-        total_out = out_dims[0] * 2
+    if all(r.tensors[n].ggml_type == GGML_TYPE_Q8_0 for n in names) and device.type == "cuda":
+        raw_parts = []
+        out_dims = []
+        in_f = None
+        for n in names:
+            info = r.tensors[n]
+            if info.ggml_type != GGML_TYPE_Q8_0:
+                raise ValueError(f"Expected Q8_0 for {n}, got ggml_type={info.ggml_type}")
+            n_out, n_in = int(info.shape[0]), int(info.shape[1])
+            if in_f is None:
+                in_f = n_in
+            elif in_f != n_in:
+                raise ValueError(f"Mismatched in_features for {names}")
+            out_dims.append(n_out)
+            raw_parts.append(_read_raw_u8(r, n))
+        assert in_f is not None
+        row_bytes = (in_f // 32) * 34
+        if interleave:
+            if len(raw_parts) != 2 or out_dims[0] != out_dims[1]:
+                raise ValueError(f"interleave requires 2 equal-height matrices, got {out_dims}")
+            p0 = raw_parts[0].view(out_dims[0], row_bytes)
+            p1 = raw_parts[1].view(out_dims[1], row_bytes)
+            raw_cat = torch.stack((p0, p1), dim=1).reshape(-1).to(device=device)
+            total_out = out_dims[0] * 2
+        else:
+            raw_cat = torch.cat(raw_parts, dim=0).to(device=device)
+            total_out = sum(out_dims)
+        del raw_parts
+        qs, scales = quantize_q4_0_from_q8_0_persistent(raw_cat, total_out, in_f)
+        del raw_cat
     else:
-        raw_cat = torch.cat(raw_parts, dim=0).to(device=device)
-        total_out = sum(out_dims)
-    del raw_parts
-    qs, scales = quantize_q4_0_from_q8_0_persistent(raw_cat, total_out, in_f)
-    del raw_cat
+        dense_parts = []
+        out_dims = []
+        in_f = None
+        for n in names:
+            info = r.tensors[n]
+            if info.ggml_type not in (*_DENSE_DFLASH_TYPES, GGML_TYPE_Q8_0):
+                raise ValueError(f"Expected Q8_0/BF16/F16/F32 for {n}, got ggml_type={info.ggml_type}")
+            n_out, n_in = int(info.shape[0]), int(info.shape[1])
+            if in_f is None:
+                in_f = n_in
+            elif in_f != n_in:
+                raise ValueError(f"Mismatched in_features for {names}")
+            out_dims.append(n_out)
+            dense_parts.append(r.read_tensor(n, dtype=torch.bfloat16))
+        assert in_f is not None
+        if interleave:
+            if len(dense_parts) != 2 or out_dims[0] != out_dims[1]:
+                raise ValueError(f"interleave requires 2 equal-height matrices, got {out_dims}")
+            w_cat = torch.stack((dense_parts[0], dense_parts[1]), dim=1).reshape(out_dims[0] * 2, in_f).contiguous()
+        else:
+            w_cat = torch.cat(dense_parts, dim=0).contiguous()
+        del dense_parts
+        qs, scales = quantize_q4_0_from_dense_persistent(w_cat, device)
+        del w_cat
     nbytes = qs.nbytes + scales.nbytes
     return Q4Weight(
         name=packed_name,
         qs=qs,
         scales=scales,
-        out_features=out_dims[0] if interleave else total_out,
+        out_features=out_dims[0] if interleave else sum(out_dims),
         in_features=in_f,
     ), nbytes
 
@@ -514,7 +678,8 @@ def _load_dflash_weights(cfg, device: torch.device) -> Bonsai9BDFlashWeights:
         sel_succ, nb = _load_q4_weight(r, "selector_successor.weight", device)
         alloc += nb
 
-    torch.cuda.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     storage = active_core_storage()
     if storage is not None:
         storage.seal_low_window()

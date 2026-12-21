@@ -257,6 +257,8 @@ class GGUFReader:
             q3 = ((qs >> 6) & 0x03).astype(np.float32) - 1.0
             vals = np.stack((q0, q1, q2, q3), axis=-1).reshape(-1, 128) * scales
             out = torch.from_numpy(vals.reshape(info.shape))
+        elif t == GGML_TYPE_PTQ1_0:
+            out = _dequantize_ptq1_0_cpu(mv, info.shape)
         elif t == GGML_TYPE_Q4_0:
             raw = np.frombuffer(mv, dtype=np.uint8).reshape(-1, 18)
             scales = raw[:, :2].copy().view(np.float16).astype(np.float32)
@@ -293,3 +295,33 @@ def _dequantize_q6_k_cpu(mv: memoryview, shape: tuple[int, ...]) -> torch.Tensor
     out[:, :, 2, :] = d * scales[:, :, 4 + s_idx] * q3
     out[:, :, 3, :] = d * scales[:, :, 6 + s_idx] * q4
     return torch.from_numpy(out.reshape(shape))
+
+
+def _dequantize_ptq1_0_cpu(mv: memoryview, shape: tuple[int, ...]) -> torch.Tensor:
+    """Dequantize PrismML PTQ1_0 blocks (128 ternary weights / 28 bytes) on CPU."""
+    raw = np.frombuffer(mv, dtype=np.uint8).reshape(-1, 28)
+    n_blocks = raw.shape[0]
+    scales = raw[:, 26:28].copy().view(np.float16).astype(np.float32)  # [n_blocks, 1]
+    trits = np.empty((n_blocks, 128), dtype=np.int16)
+
+    v16 = raw[:, :16].astype(np.uint16)
+    for t in range(5):
+        w = v16 * 3
+        trits[:, 16 * t : 16 * (t + 1)] = (w >> 8) & 3
+        v16 = w & 0xFF
+
+    v8 = raw[:, 16:24].astype(np.uint16)
+    for t in range(5):
+        w = v8 * 3
+        trits[:, 80 + 8 * t : 80 + 8 * (t + 1)] = (w >> 8) & 3
+        v8 = w & 0xFF
+
+    vh = raw[:, 24:26].astype(np.uint16)
+    for t in range(4):
+        w = vh * 3
+        trits[:, 120 + 2 * t : 120 + 2 * (t + 1)] = (w >> 8) & 3
+        vh = w & 0xFF
+
+    lut = np.array([-1.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    vals = lut[trits] * scales
+    return torch.from_numpy(vals.reshape(shape))
