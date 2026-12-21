@@ -138,8 +138,9 @@ def test_inkling2_mini_emits_valid_per_plane_k4v8_codec_layout():
             rms_norm_eps=1e-6, max_position_embeddings=1048576,
         ),
     )
-    for prefill_chunk in (128, 384, 512):
+    for prefill_chunk in (128, 384, 512, 768, 1024, 1536, 2048, 3072, 4096):
         ring_len = cfg.ring_len(prefill_chunk)
+        assert ring_len == 1024 + {2048: 256, 3072: 512, 4096: 512}.get(prefill_chunk, prefill_chunk)
         local_k_plane = ring_len * cfg.num_kv_heads * (cfg.head_dim // 2)
         local_ksf_plane = ring_len * cfg.num_kv_heads * (cfg.head_dim // 16)
         local_v_plane = ring_len * cfg.num_kv_heads * cfg.head_dim
@@ -170,10 +171,13 @@ def test_inkling2_mini_emits_valid_per_plane_k4v8_codec_layout():
 
     from hyperflare_jetson_recipes.recipes.inkling2_mini.pool import draft_kv_layout
 
-    for prefill_chunk in (128, 384, 512):
+    for prefill_chunk in (128, 384, 512, 768, 1024, 1536, 2048, 3072, 4096):
         ring_len = cfg.ring_len(prefill_chunk)
         for mode in ("swa_ring", "ring_all"):
             dl = draft_kv_layout(cfg, prefill_chunk=prefill_chunk, dspark=True, draft_kv_mode=mode)
+            assert dl.ring_local_len == max(1024, prefill_chunk)
+            if mode == "ring_all":
+                assert dl.ring_global_len == max(2048, prefill_chunk)
             layout = continuation_layout(cfg, prefill_chunk=prefill_chunk, dspark=True, draft_kv_mode=mode)
             pages = {
                 name: torch.zeros((2, *shape), dtype=torch.uint8)

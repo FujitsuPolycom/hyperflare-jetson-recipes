@@ -3546,8 +3546,17 @@ void inkling2_attn_verify_k4v8(
         constexpr int KW = decltype(tag_kw)::value;
         constexpr bool A2 = decltype(tag_a2)::value;
         constexpr bool TP = decltype(tag_tp)::value;
-        constexpr int SMEM = (int)sizeof(inkling2_sm87::VerifyV35SmemLayout<3, BQ, QW, KW, A2, TP>);
+        using Smem = inkling2_sm87::VerifyV35SmemLayout<3, BQ, QW, KW, A2, TP>;
+        constexpr int SMEM = (int)sizeof(Smem);
         auto kern = inkling2_sm87::inkling2_attn_verify_k4v8_v35_kernel<3, BQ, QW, KW, 2, A2, TP>;
+        if constexpr (BQ <= 4 && QW == 1 && KW == 4 && A2 && !TP) {
+            using inkling2_sm87::AttentionKV;
+            if (ring_len == 0 && window_size == 0) {
+                kern = inkling2_sm87::inkling2_attn_verify_k4v8_v35_kernel<3, BQ, QW, KW, 2, A2, TP, AttentionKV::Paged>;
+            } else if (ring_len >= KW * Smem::BK && window_size > 0) {
+                kern = inkling2_sm87::inkling2_attn_verify_k4v8_v35_kernel<3, BQ, QW, KW, 2, A2, TP, AttentionKV::Ring>;
+            }
+        }
         inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
         dim3 grid((unsigned)((max_q_len + BQ - 1) / BQ), (unsigned)H_kv, (unsigned)(B * launch_splits));
         kern<<<grid, QW * KW * 32, SMEM, stream>>>(

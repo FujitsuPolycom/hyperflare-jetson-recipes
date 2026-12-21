@@ -4314,10 +4314,14 @@ __global__ void q4_0_hmma_v35_bf16_kernel(
     const int eff_m = (d_active_m != nullptr) ? min(M, max(0, __ldg(d_active_m))) : M;
 
     const int pid = blockIdx.x;
+    // Pack the last group across the live rows of the 144-column tile. The
+    // captured grid still covers the full capacity, including an empty replay.
+    const int live_m = BN == 144 ? (eff_m + BM - 1) / BM : grid_m;
+    if (BN == 144 && pid >= live_m * grid_n) return;
     const int num_pid_in_group = GROUP_M * grid_n;
     const int group_id = pid / num_pid_in_group;
     const int first_pid_m = group_id * GROUP_M;
-    const int group_size_m = min(grid_m - first_pid_m, GROUP_M);
+    const int group_size_m = min(live_m - first_pid_m, GROUP_M);
     const int pid_in_group = pid % num_pid_in_group;
     const int pid_m = first_pid_m + (pid_in_group % group_size_m);
     const int pid_n = pid_in_group / group_size_m;
@@ -4595,10 +4599,20 @@ static inline void launch_q4_hmma_v35_prod(
                 std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
         return;
     }
-    // The 6144-column projection fits 32 full tiles with the same eight warps.
-    if (M == 768 && N == 6144 && K == 2304) {
+    // Larger text prefill captures pass the live row count. Keep the original
+    // dispatch for unmasked callers such as the vision encoder.
+    const bool tuned_prefill = M == 768 ||
+        (d_active_m != nullptr && (M == 1024 || M == 1536 || M == 2048 || M == 3072 || M == 4096));
+    if (tuned_prefill && N == 6144 && K == 2304) {
         run_cfg(std::integral_constant<int, 128>{}, std::integral_constant<int, 192>{},
                 std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{},
+                std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        return;
+    }
+    // Six warps compute 24 columns each, leaving 16 complete tiles per row block.
+    if (tuned_prefill && N == 2304 && K == 3072) {
+        run_cfg(std::integral_constant<int, 128>{}, std::integral_constant<int, 144>{},
+                std::integral_constant<int, 1>{}, std::integral_constant<int, 6>{},
                 std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
         return;
     }

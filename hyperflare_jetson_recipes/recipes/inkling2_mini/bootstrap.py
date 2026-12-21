@@ -59,7 +59,7 @@ from hyperflare_jetson_recipes.components.runtime_helpers import (
 )
 from hyperflare_jetson_recipes.components.speculation import SpeculativeRngState
 
-from .config import Inkling2MiniConfig, PAGE_TOKENS
+from .config import Inkling2MiniConfig, PAGE_TOKENS, local_prefill_rows
 from .contract import prepare as prepare_contract
 from .decoder import PreparedInkling2MiniDecoder
 from .dspark import PreparedDSparkContext, PreparedDSparkPrefill, PreparedDSparkRound
@@ -257,7 +257,7 @@ class Inkling2MiniParameters(RecipeParameters):
     def adjust_rank_costs(self, costs, context):
         costs = super().adjust_rank_costs(costs, context)
         chunk = context.root.prefill_chunk
-        extra_ring_bytes = 40 * (chunk - 128) * 1600
+        extra_ring_bytes = 40 * (local_prefill_rows(chunk) - 128) * 1600
         extra_graph_bytes = 0
         if chunk >= 1024:
             extra_graph_bytes = 48 << 20

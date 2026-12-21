@@ -65,7 +65,7 @@ def test_inkling2_parameters_moe_layout_and_imad_validation():
         _resolve_cli(["--moe-b4-m2-imad", "50"])
 
 
-def test_inkling2_parameters_adjust_rank_costs_for_chunks_128_384_512():
+def test_inkling2_parameters_adjust_rank_costs_for_prefill_chunks():
     base_costs = RECIPE.ranks[1]
     resolved_128 = _resolve_cli(["--prefill-chunk-size", "128"])
     ctx_128 = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=resolved_128, defaults=RECIPE.parameters)
@@ -73,13 +73,16 @@ def test_inkling2_parameters_adjust_rank_costs_for_chunks_128_384_512():
     assert baseline_128.state_row_bytes == base_costs.state_row_bytes
     assert baseline_128.image_state_row_bytes == base_costs.image_state_row_bytes
 
-    for chunk, expected_graph_delta in ((128, 0), (384, 16 << 20), (512, 24 << 20)):
+    for chunk, graph_mib in (
+        (128, 0), (384, 16), (512, 24), (768, 36), (1024, 48), (1536, 48), (2048, 48), (3072, 48), (4096, 48),
+    ):
         resolved = _resolve_cli(["--prefill-chunk-size", str(chunk)])
         ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=resolved, defaults=RECIPE.parameters)
         adjusted = resolved.adjust_rank_costs(base_costs, ctx)
-        expected_ring_delta = 40 * (chunk - 128) * 1600
+        local_rows = {2048: 256, 3072: 512, 4096: 512}.get(chunk, chunk)
+        expected_ring_delta = 40 * (local_rows - 128) * 1600
         assert adjusted.state_row_bytes == baseline_128.state_row_bytes + expected_ring_delta
-        assert adjusted.graph_bytes == baseline_128.graph_bytes + expected_graph_delta
+        assert adjusted.graph_bytes == baseline_128.graph_bytes + (graph_mib << 20)
         assert adjusted.image_state_row_bytes == baseline_128.image_state_row_bytes + expected_ring_delta
 
 
@@ -251,6 +254,15 @@ def test_inkling2_parameters_disk_embed_and_draft_kv_modes(tmp_path):
     c_ra = ring_all_def.adjust_rank_costs(base_costs, ctx_ra)
     assert c_ra.page_bytes == 1_638_400
     assert c_ra.state_row_bytes == c_paged.state_row_bytes + (2 * 1024 + 2048) * 1600 - 3 * 204_800
+
+    for chunk in (768, 1024, 1536, 2048, 3072, 4096):
+        opt = _resolve_cli(["--draft-kv-mode", "ring_all", "--prefill-chunk-size", str(chunk)])
+        ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=opt, defaults=RECIPE.parameters)
+        costs = opt.adjust_rank_costs(base_costs, ctx)
+        target = 40 * ({2048: 256, 3072: 512, 4096: 512}.get(chunk, chunk) - 128) * 1600
+        draft = (2 * max(0, chunk - 1024) + max(0, chunk - 2048)) * 1600
+        assert costs.state_row_bytes == c_ra.state_row_bytes + target + draft
+        assert costs.page_bytes == c_ra.page_bytes
 
     # Verify page_bytes helper matches adjust_rank_costs across all modes.
     cfg = Inkling2MiniConfig(

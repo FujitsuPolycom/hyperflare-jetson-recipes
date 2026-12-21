@@ -496,7 +496,13 @@ __device__ __forceinline__ void quantize_store_q8_128_moe_warp(
         fwht_128_warp_inplace(x0, x1, x2, x3, lane);
     }
     float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
-    amax = warp_reduce_max(amax);
+    if constexpr (TC_LAYOUT) {
+        // Nonnegative FP32 values sort by unsigned bits. Retain fmaxf's NaN handling.
+        const uint32_t peak = __reduce_max_sync(0xFFFFFFFFu, __float_as_uint(amax));
+        amax = peak > 0x7F800000u ? warp_reduce_max(amax) : __uint_as_float(peak);
+    } else {
+        amax = warp_reduce_max(amax);
+    }
     const float scale_mul = USE_FWHT ? (INV_SQRT_128 / 127.0f) : (1.0f / 127.0f);
     const float d = amax * scale_mul;
     const float inv_d = (amax == 0.0f) ? 0.0f : (127.0f / amax);
@@ -508,37 +514,38 @@ __device__ __forceinline__ void quantize_store_q8_128_moe_warp(
     const int q1 = qclamp(x1);
     const int q2 = qclamp(x2);
     const int q3 = qclamp(x3);
-    const int isum = warp_reduce_sum_i32(q0 + q1 + q2 + q3);
-
-    auto pack4 = [](int q) -> uint32_t {
-        const uint32_t b0 = (uint32_t)(uint8_t)(int8_t)q;
-        const uint32_t b1 = __shfl_down_sync(0xFFFFFFFF, b0, 1);
-        const uint32_t b2 = __shfl_down_sync(0xFFFFFFFF, b0, 2);
-        const uint32_t b3 = __shfl_down_sync(0xFFFFFFFF, b0, 3);
-        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-    };
-    const uint32_t w0 = pack4(q0);
-    const uint32_t w1 = pack4(q1);
-    const uint32_t w2 = pack4(q2);
-    const uint32_t w3 = pack4(q3);
-
-    const int64_t total_blks = (int64_t)num_rows * bpr;
     if constexpr (TC_LAYOUT) {
-        const uint32_t o0 = __shfl_xor_sync(0xFFFFFFFF, w0, 16);
-        const uint32_t o1 = __shfl_xor_sync(0xFFFFFFFF, w1, 16);
-        const uint32_t o2 = __shfl_xor_sync(0xFFFFFFFF, w2, 16);
-        const uint32_t o3 = __shfl_xor_sync(0xFFFFFFFF, w3, 16);
-        if ((lane & 3) == 0 && lane < 16) {
-            const int tid4 = lane >> 2;
-            uint4 * y_tc = reinterpret_cast<uint4 *>(vy) + ((int64_t)kb * num_rows + row) * 8;
-            y_tc[tid4 * 2 + 0] = make_uint4(w0, o0, w1, o1);
-            y_tc[tid4 * 2 + 1] = make_uint4(w2, o2, w3, o3);
-        }
+        const int isum = __reduce_add_sync(0xFFFFFFFFu, q0 + q1 + q2 + q3);
+        // One word per lane. Adjacent words alternate half-warps, and each
+        // pair selects one of the four bytes from four consecutive lanes.
+        const uint32_t bytes = __byte_perm(__byte_perm(q0, q1, 0x40), __byte_perm(q2, q3, 0x40), 0x5410);
+        const int first = 16 * (lane & 1) + 4 * (lane >> 3);
+        const int select = 0x40 + 0x11 * ((lane >> 1) & 3);
+        const uint32_t a = __shfl_sync(0xFFFFFFFFu, bytes, first);
+        const uint32_t b = __shfl_sync(0xFFFFFFFFu, bytes, first + 1);
+        const uint32_t c = __shfl_sync(0xFFFFFFFFu, bytes, first + 2);
+        const uint32_t e = __shfl_sync(0xFFFFFFFFu, bytes, first + 3);
+        const int64_t block = (int64_t)kb * num_rows + row;
+        reinterpret_cast<uint32_t *>(vy)[block * 32 + lane] =
+            __byte_perm(__byte_perm(a, b, select), __byte_perm(c, e, select), 0x5410);
         if (lane == 0) {
-            float2 * y_db = reinterpret_cast<float2 *>(vy + total_blks * 128);
-            y_db[(int64_t)kb * num_rows + row] = make_float2(d, -d * (float)isum);
+            float2 * y_db = reinterpret_cast<float2 *>(vy + (int64_t)num_rows * bpr * 128);
+            y_db[block] = make_float2(d, -d * (float)isum);
         }
     } else {
+        const int isum = warp_reduce_sum_i32(q0 + q1 + q2 + q3);
+        auto pack4 = [](int q) -> uint32_t {
+            const uint32_t b0 = (uint32_t)(uint8_t)(int8_t)q;
+            const uint32_t b1 = __shfl_down_sync(0xFFFFFFFF, b0, 1);
+            const uint32_t b2 = __shfl_down_sync(0xFFFFFFFF, b0, 2);
+            const uint32_t b3 = __shfl_down_sync(0xFFFFFFFF, b0, 3);
+            return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        };
+        const uint32_t w0 = pack4(q0);
+        const uint32_t w1 = pack4(q1);
+        const uint32_t w2 = pack4(q2);
+        const uint32_t w3 = pack4(q3);
+        const int64_t total_blks = (int64_t)num_rows * bpr;
         if ((lane & 3) == 0) {
             const int half = lane >> 4;
             const int tid4 = (lane & 15) >> 2;
@@ -5091,25 +5098,25 @@ __device__ __forceinline__ void do_1blk_2n(
     }
 }
 
-template <int THREADS, int W1_XOR>
+template <int W1_XOR>
 __device__ __forceinline__ void stage_w13_nwt_async(
     uint4 * __restrict__ s_q26_st, uint4 * __restrict__ s_sc_st,
     const uint8_t * __restrict__ w13_q26, const uint32_t * __restrict__ w13_scales,
     const int64_t chunk0, const int iters, const int wt_cnt, const int it, const int th
 ) {
-    const int64_t c0 = chunk0 + it;
-    const int total_u4 = wt_cnt * B4_CHUNK_U4;
-#pragma unroll
-    for (int idx = th; idx < total_u4; idx += THREADS) {
-        const int wt = idx / B4_CHUNK_U4;
-        const int u  = idx - wt * B4_CHUNK_U4;
-        const int u_dst = (W1_XOR != 0 && u >= 32 && u < 64) ? (u ^ W1_XOR) : u;
-        cp_async_cg_16(s_q26_st + wt * B4_CHUNK_U4 + u_dst,
-            reinterpret_cast<const uint4 *>(w13_q26 + (c0 + (int64_t)wt * iters) * (B4_CHUNK_U4 * 16)) + u);
-    }
-    if (th < wt_cnt * 8) {
-        const int wt = th >> 3, u = th & 7;
-        cp_async_cg_16(s_sc_st + th, reinterpret_cast<const uint4 *>(w13_scales + (c0 + (int64_t)wt * iters) * 32) + u);
+    // Each warp stages its own three full planes and eight tail vectors.
+    static_assert(B4_CHUNK_U4 == 3 * 32 + 8);
+    const int wt = th >> 5, lane = th & 31;
+    if (wt >= wt_cnt) return;
+    const int64_t chunk = chunk0 + (int64_t)wt * iters + it;
+    const uint4 * src = reinterpret_cast<const uint4 *>(w13_q26) + chunk * B4_CHUNK_U4;
+    uint4 * dst = s_q26_st + wt * B4_CHUNK_U4;
+    cp_async_cg_16(dst + lane, src + lane);
+    cp_async_cg_16(dst + 32 + (lane ^ W1_XOR), src + 32 + lane);
+    cp_async_cg_16(dst + 64 + lane, src + 64 + lane);
+    if (lane < 8) {
+        cp_async_cg_16(dst + 96 + lane, src + 96 + lane);
+        cp_async_cg_16(s_sc_st + wt * 8 + lane, reinterpret_cast<const uint4 *>(w13_scales + chunk * 32) + lane);
     }
 }
 
@@ -5173,7 +5180,7 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
         const int64_t chunk0 = ((int64_t)e * num_wtiles + wtile0) * iters;
         const int wt_loc = (warp_n < wt_cnt) ? warp_n : 0;
 
-        stage_w13_nwt_async<THREADS, 1>(sm.gemm.q26[0], sm.gemm.sc[0], w13_q26, w13_scales, chunk0, iters, wt_cnt, 0, th);
+        stage_w13_nwt_async<1>(sm.gemm.q26[0], sm.gemm.sc[0], w13_q26, w13_scales, chunk0, iters, wt_cnt, 0, th);
         stage_b_kb_async<THREADS, BM>(sm.gemm.b[0], sm.gemm.db[0], y_tc_base, y_db_base, sm.gemm.yrow, 0, num_y_rows, th);
         cp_async_commit(); cp_async_wait<0>(); __syncthreads();
 
@@ -5189,7 +5196,7 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
             const uint8_t * w_ptr = reinterpret_cast<const uint8_t *>(sm.gemm.q26[wst] + wt_loc * B4_CHUNK_U4);
             const uint32_t * sc_ptr = reinterpret_cast<const uint32_t *>(sm.gemm.sc[wst] + wt_loc * 8);
             stage_b_kb_async<THREADS, BM>(sm.gemm.b[1], sm.gemm.db[1], y_tc_base, y_db_base, sm.gemm.yrow, it * 2 + 1, num_y_rows, th);
-            if (it + 1 < iters) stage_w13_nwt_async<THREADS, 1>(sm.gemm.q26[nwst], sm.gemm.sc[nwst], w13_q26, w13_scales, chunk0, iters, wt_cnt, it + 1, th);
+            if (it + 1 < iters) stage_w13_nwt_async<1>(sm.gemm.q26[nwst], sm.gemm.sc[nwst], w13_q26, w13_scales, chunk0, iters, wt_cnt, it + 1, th);
             cp_async_commit();
             do_1blk_2n<NT, 1>(w_ptr, sc_ptr, p0_lo * 2, p0_hi * 2, w_ptr, sc_ptr, p1_lo * 2, p1_hi * 2, sm.gemm.b[0], sm.gemm.db[0], is_up, gid, tid, acc0, acc1);
             cp_async_wait<0>(); __syncthreads();
@@ -5292,7 +5299,7 @@ __global__ void b4b10_v6_w13_8w_fused_kernel(
     const int64_t chunk0 = ((int64_t)e * num_wtiles + wtile0) * iters;
     const uint4 * y_tc_base = reinterpret_cast<const uint4 *>(q8_tc);
     const float2 * y_db_base = reinterpret_cast<const float2 *>(q8_tc + (int64_t)bpr * num_y_rows * 128);
-    stage_w13_nwt_async<THREADS, 1>(sm.gemm.q26[0], sm.gemm.sc[0], w13_q26, w13_scales, chunk0, iters, wt_cnt, 0, th);
+    stage_w13_nwt_async<1>(sm.gemm.q26[0], sm.gemm.sc[0], w13_q26, w13_scales, chunk0, iters, wt_cnt, 0, th);
 
     const int wt_loc = (warp_n < wt_cnt) ? warp_n : 0;
     const int is_up = gid & 1, p0_lo = (gid >> 1), p0_hi = p0_lo + 4, p1_lo = 8 + (gid >> 1), p1_hi = p1_lo + 4;
@@ -5317,7 +5324,7 @@ __global__ void b4b10_v6_w13_8w_fused_kernel(
             stage_b_kb_async<THREADS, ACT_NT * 8>(
                 reinterpret_cast<uint4 (*)[8]>(sm.gemm.b[1]), sm.gemm.db[1],
                 y_tc_base, y_db_base, sm.gemm.yrow, it * 2 + 1, num_y_rows, th);
-            if (it + 1 < iters) stage_w13_nwt_async<THREADS, 1>(sm.gemm.q26[nwst], sm.gemm.sc[nwst], w13_q26, w13_scales, chunk0, iters, wt_cnt, it + 1, th);
+            if (it + 1 < iters) stage_w13_nwt_async<1>(sm.gemm.q26[nwst], sm.gemm.sc[nwst], w13_q26, w13_scales, chunk0, iters, wt_cnt, it + 1, th);
             cp_async_commit();
             do_1blk_2n<ACT_NT, 1>(w_ptr, sc_ptr, p0_lo * 2, p0_hi * 2, w_ptr, sc_ptr, p1_lo * 2, p1_hi * 2, sm.gemm.b[0], sm.gemm.db[0], is_up, gid, tid, a0, a1);
             cp_async_wait<0>(); __syncthreads();

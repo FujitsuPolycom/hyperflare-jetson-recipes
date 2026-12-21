@@ -13,6 +13,13 @@ PAGE_TOKENS = 128
 DEFAULT_PREFILL_CHUNK = 128
 
 
+def local_prefill_rows(chunk: int) -> int:
+    """Maximum number of new keys written before local attention consumes them."""
+    if chunk == 2048:
+        return 256
+    return 512 if chunk in (3072, 4096) else chunk
+
+
 @dataclass(frozen=True)
 class LoopConfig:
     core_start: int
@@ -178,7 +185,7 @@ class Inkling2MiniConfig:
         return sum(1 for idx, _ in self.visits if self.is_local(idx))
 
     def ring_len(self, prefill_chunk: int = DEFAULT_PREFILL_CHUNK) -> int:
-        return self.sliding_window + prefill_chunk
+        return self.sliding_window + local_prefill_rows(prefill_chunk)
 
     @classmethod
     def from_snapshot(cls, snapshot: Path) -> Inkling2MiniConfig:
