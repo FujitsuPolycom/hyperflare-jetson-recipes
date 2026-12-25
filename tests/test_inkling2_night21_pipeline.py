@@ -94,14 +94,14 @@ def _inkling_cfg() -> Inkling2MiniConfig:
 @pytest.mark.parametrize(
     ("chunk", "concurrency", "tailskip", "draft_tokens", "expected_local_rows", "expected_state_row_bytes"),
     [
-        # Existing v41 512-chunk C1/C2 profiles preserved with Auto-TailSkip + vision + ring_all.
+        # 512-token prefill chunk C1/C2 profiles with Auto-TailSkip, vision, and ring_all draft KV.
         (512, 1, "auto", 5, 512, 108_422_400),
         (512, 2, "auto", 5, 512, 108_422_400),
-        # Astral night21 2K C1/C2 verified geometry (92,038,400 B/row; 184,076,800 C1 / 276,115,200 C2).
+        # 2048-token prefill chunk C1/C2 geometry (92,038,400 B/row; 184,076,800 B at C=1, 276,115,200 B at C=2).
         (2048, 1, "off", 3, 256, 92_038_400),
         (2048, 2, "off", 3, 256, 92_038_400),
         (2048, 2, "auto", 3, 256, 92_038_400),
-        # Astral night21 4K C1/C2 verified geometry (111,699,200 B/row; 223,398,400 C1 / 335,097,600 C2).
+        # 4096-token prefill chunk C1/C2 geometry (111,699,200 B/row; 223,398,400 B at C=1, 335,097,600 B at C=2).
         (4096, 1, "off", 3, 512, 111_699_200),
         (4096, 2, "off", 3, 512, 111_699_200),
         (4096, 2, "auto", 3, 512, 111_699_200),
@@ -254,3 +254,13 @@ def test_sm87_cuda_loaders_prefer_prebuilt_module_and_guard_aarch64_atomics(
             assert ("-Xcompiler=-mno-outline-atomics" in captured["cflags"]) is expect_flag
     finally:
         loader.cache_clear()
+
+
+def test_tailskip_help_uses_plain_capability_prose():
+    params = RECIPE.parameters
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=params, defaults=params)
+    parser = argparse.ArgumentParser(add_help=True)
+    params.add_arguments(parser, ctx, include_multi_host=False)
+    help_text = parser.format_help()
+    assert "flare-local-inference" not in help_text
+    assert "negative economic-cut proposal_confidence sentinels" in help_text

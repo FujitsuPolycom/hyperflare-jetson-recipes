@@ -433,7 +433,11 @@ def sm87_filter_probabilities_out(
     output: torch.Tensor,
     top_p_workspace: torch.Tensor,
 ) -> None:
-    """Filter logits on <=16-SM GPUs (Orin Nano 8 SMs) via softmax -> top_k_renorm_probs -> top_p_renorm_probs."""
+    """Filter logits on <=16-SM GPUs via deterministic probability-space top-k and top-p renormalization.
+
+    Remove this local fallback once <=16-SM in-place FlashInfer sampling lands in
+    NVIDIA/hyperflare-inference (ignition.components.flashinfer_sampling.filter_probabilities_out).
+    """
     from flashinfer import sampling
     from flashinfer.utils import device_support_pdl
     from ignition.components.flashinfer_sampling import filter_probabilities_out
@@ -446,7 +450,7 @@ def sm87_filter_probabilities_out(
         probabilities = module.softmax(
             softmax_workspace, logits, None, 1.0, device_support_pdl(logits.device)
         )
-        probabilities = module.top_k_renorm_probs(probabilities, top_k, 0, row_states, False)
+        probabilities = module.top_k_renorm_probs(probabilities, top_k, 0, row_states, True)
         torch.ops.flashinfer.top_p_renorm_probs_out(
             probabilities, output, top_p, 0.0, True, top_p_workspace
         )

@@ -204,7 +204,7 @@ class DSparkWeights:
     def nbytes(self) -> int:
         return int(
             self.alpha.nbytes + self.mask_embedding.nbytes + self.norm.nbytes
-            + self.context_k_norms.nbytes + sum(l.nbytes for l in self.layers)
+            + self.context_k_norms.nbytes + sum(layer.nbytes for layer in self.layers)
             + self.recurrent.nbytes
         )
 
@@ -217,7 +217,7 @@ def _fold_and_pack_recurrent_head(
     chunk_rows: int = 8192,
 ) -> tuple[Q4Weight, torch.Tensor]:
     """Fold unembed @ hidden_out in FP64 on GPU in row chunks and pack directly to persistent Q4_0."""
-    V, H = int(unembed_cpu_bf16.shape[0]), int(unembed_cpu_bf16.shape[1])
+    V = int(unembed_cpu_bf16.shape[0])
     R = int(hidden_out_cpu_bf16.shape[1])
     if R % 32 != 0:
         raise ValueError(f"DSpark markov_rank={R} must be divisible by 32 for Q4_0")
@@ -539,16 +539,16 @@ class Inkling2MiniWeights:
 
             # Load per-layer non-expert tensors from model-frozen.safetensors
             layer_frozen: list[dict[str, object]] = []
-            for l in range(cfg.layers):
-                prefix = f"model.llm.layers.{l}"
-                local = cfg.is_local(l)
+            for layer_idx in range(cfg.layers):
+                prefix = f"model.llm.layers.{layer_idx}"
+                local = cfg.is_local(layer_idx)
 
                 attn_q = None
-                if l > 0:
-                    aq = f_frozen.get_tensor(f"model.llm.attn_res.attn_queries.{l - 1}").float()
+                if layer_idx > 0:
+                    aq = f_frozen.get_tensor(f"model.llm.attn_res.attn_queries.{layer_idx - 1}").float()
                     aq = aq.reshape(-1, H) * inv_sqrt_h
                     attn_q = _persist(aq, device, torch.float32)
-                mq = f_frozen.get_tensor(f"model.llm.attn_res.mlp_queries.{l}").float().reshape(1, H) * inv_sqrt_h
+                mq = f_frozen.get_tensor(f"model.llm.attn_res.mlp_queries.{layer_idx}").float().reshape(1, H) * inv_sqrt_h
                 mlp_q = _persist(mq, device, torch.float32)
 
                 if local:
@@ -597,7 +597,7 @@ class Inkling2MiniWeights:
                 router_bias = _persist(f_frozen.get_tensor(f"{prefix}.mlp.gate.bias"), device, torch.float32)
 
                 controllers = None
-                if cfg.loop.core_start <= l < cfg.loop.core_end:
+                if cfg.loop.core_start <= layer_idx < cfg.loop.core_end:
                     gates = []
                     for sname in CONTROLLER_STREAMS:
                         cpre = f"{prefix}.controllers.{sname}"
@@ -609,7 +609,7 @@ class Inkling2MiniWeights:
                     controllers = LayerControllers(*gates)
 
                 layer_frozen.append(dict(
-                    index=l, is_local=local, attn_query=attn_q, mlp_query=mlp_q,
+                    index=layer_idx, is_local=local, attn_query=attn_q, mlp_query=mlp_q,
                     input_norms=in_norms, mlp_norm=mlp_norm,
                     wq_gate=wq_gate, wk_dv=wk_dv, wv_dv=wv_dv, wo_ud=wo_ud,
                     wr_sink=wr_sink, q_l2_clip=q_l2_clip, rel_l2_clip=rel_l2_clip,
@@ -639,8 +639,8 @@ class Inkling2MiniWeights:
             )
             from ignition.preparation.persistent import persistent_empty
         layers: list[Inkling2MiniLayerWeights] = []
-        for l in range(cfg.layers):
-            prefix = f"model.llm.layers.{l}.mlp.experts"
+        for layer_idx in range(cfg.layers):
+            prefix = f"model.llm.layers.{layer_idx}.mlp.experts"
             shard_path = snapshot / weight_map[f"{prefix}.w13_weight"]
             with safe_open(str(shard_path), framework="pt", device="cpu") as f_exp:
                 if use_b4b10:
@@ -666,7 +666,7 @@ class Inkling2MiniWeights:
                 s_dn = _persist(f_exp.get_tensor(f"{prefix}.fwht128_signs_down"), device, torch.float32)
             _drop_page_cache(shard_path)
             layers.append(Inkling2MiniLayerWeights(
-                **layer_frozen[l],
+                **layer_frozen[layer_idx],
                 w13_weight=w13,
                 w2_weight=w2,
                 w13_q26=w13_q26,

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 
 from ignition.preparation.persistent import persistent_copy
 
@@ -25,7 +24,6 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import (
     op_fused_norm_cat_down,
     op_fused_norm_cat_down_3x,
     op_fused_sigmoid_gate_quantize_q8_32,
-    op_sigmoid_gate_strided_bf16,
     op_gate_mix_rmsnorm,
     op_gate_mix_rmsnorm_3x,
     op_norm_cat_cross_pass,
@@ -474,21 +472,30 @@ class PreparedInkling2MiniDecoder:
                             h0, n0, n1, probs, ctrl.q.down, ctrl.k.down, ctrl.v.down,
                             dn_q, dn_k, dn_v, base_s, self.num_cross_pass_streams, eps, d_active_m,
                         )
-                        fg_q = bf16_linear(dn_q, ctrl.q.forget_gain); del dn_q
-                        fg_k = bf16_linear(dn_k, ctrl.k.forget_gain); del dn_k
-                        fg_v = bf16_linear(dn_v, ctrl.v.forget_gain); del dn_v
+                        fg_q = bf16_linear(dn_q, ctrl.q.forget_gain)
+                        del dn_q
+                        fg_k = bf16_linear(dn_k, ctrl.k.forget_gain)
+                        del dn_k
+                        fg_v = bf16_linear(dn_v, ctrl.v.forget_gain)
+                        del dn_v
                     elif T > 8:
                         # Prefill (T>8): free all cat buffers via tiny (T, 64) dn before allocating fg_q/k/v (-6.75 MiB peak graph_pool).
                         cat_q = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
                         cat_k = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
                         cat_v = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
                         op_norm_cat_cross_pass_3x(h0, n0, n1, probs, cat_q, cat_k, cat_v, base_s, self.num_cross_pass_streams, eps, d_active_m)
-                        dn_q = bf16_linear(cat_q, ctrl.q.down); del cat_q
-                        dn_k = bf16_linear(cat_k, ctrl.k.down); del cat_k
-                        dn_v = bf16_linear(cat_v, ctrl.v.down); del cat_v
-                        fg_q = bf16_linear(dn_q, ctrl.q.forget_gain); del dn_q
-                        fg_k = bf16_linear(dn_k, ctrl.k.forget_gain); del dn_k
-                        fg_v = bf16_linear(dn_v, ctrl.v.forget_gain); del dn_v
+                        dn_q = bf16_linear(cat_q, ctrl.q.down)
+                        del cat_q
+                        dn_k = bf16_linear(cat_k, ctrl.k.down)
+                        del cat_k
+                        dn_v = bf16_linear(cat_v, ctrl.v.down)
+                        del cat_v
+                        fg_q = bf16_linear(dn_q, ctrl.q.forget_gain)
+                        del dn_q
+                        fg_k = bf16_linear(dn_k, ctrl.k.forget_gain)
+                        del dn_k
+                        fg_v = bf16_linear(dn_v, ctrl.v.forget_gain)
+                        del dn_v
                     else:
                         cat_q = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
                         cat_k = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)

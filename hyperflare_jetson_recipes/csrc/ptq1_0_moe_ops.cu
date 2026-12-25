@@ -69,7 +69,7 @@ __device__ __forceinline__ uint32_t ld_cs_u32(const void * ptr, int word_idx) {
 __device__ __forceinline__ void cp_async_ca_4(void * smem_ptr, const void * gmem_ptr) {
 #if __CUDA_ARCH__ >= 800
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
 #else
     *reinterpret_cast<uint32_t *>(smem_ptr) = *reinterpret_cast<const uint32_t *>(gmem_ptr);
 #endif
@@ -78,7 +78,7 @@ __device__ __forceinline__ void cp_async_ca_4(void * smem_ptr, const void * gmem
 __device__ __forceinline__ void cp_async_cg_16(void * smem_ptr, const void * gmem_ptr) {
 #if __CUDA_ARCH__ >= 800
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
 #else
     *reinterpret_cast<uint4 *>(smem_ptr) = *reinterpret_cast<const uint4 *>(gmem_ptr);
 #endif
@@ -86,14 +86,14 @@ __device__ __forceinline__ void cp_async_cg_16(void * smem_ptr, const void * gme
 
 __device__ __forceinline__ void cp_async_commit() {
 #if __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 
 template <int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
 #if __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT));
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 #endif
 }
 
@@ -4616,7 +4616,7 @@ using v34_b4b10::mul3_imad;
 
 __device__ __forceinline__ void cp_async_ca_8(void * smem_ptr, const void * gmem_ptr) {
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(addr), "l"(gmem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(addr), "l"(gmem_ptr) : "memory");
 }
 
 __device__ __forceinline__ void decode_2bytes_4consec_v35(

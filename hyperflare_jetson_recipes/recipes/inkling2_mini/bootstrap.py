@@ -223,8 +223,9 @@ class Inkling2MiniParameters(RecipeParameters):
         requires_speculation=True,
         default_label="off",
         help=(
-            "publish proposal_confidence with -1.0 economic-cut sentinels (requires a Flare runtime "
-            "with flare-local-inference#93; omit for unmodified stock flare run)"
+            "publish proposal_confidence with -1.0 economic-cut sentinels (requires Helios runtime "
+            "support for negative economic-cut proposal_confidence sentinels; omit on runtimes that "
+            "reject negative confidence values)"
         ),
     )
 
@@ -1133,10 +1134,13 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 add(f"speculative{b}x{w}", op, "speculative", b, w, spec_inputs, enabled=True)
 
     with phase(progress, "Prepare and tune kernels") as stage:
-        if getattr(session, "_recorded_requests", True):
+        if getattr(session, "_recorded_requests", None):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         else:
             # Inkling-2-Mini uses custom SM87 CUDA extensions with zero b12x tuning requests.
+            for callback in getattr(session, "_finalizers", ()):
+                callback()
+            session.synchronize()
             session._tune_status = "ready"
             tuning = {}
 

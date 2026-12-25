@@ -462,7 +462,7 @@ class PTQ1MoE:
     ) -> torch.Tensor:
         M = int(x.shape[0])
         H = self.hidden_size
-        I = self.intermediate_size
+        inter_dim = self.intermediate_size
         K_top = int(topk_ids.shape[1])
         device = x.device
         x_c = x.contiguous()
@@ -491,8 +491,8 @@ class PTQ1MoE:
                 tile_start = torch.empty((max_tiles,), dtype=torch.int32, device=device)
                 tile_len = torch.empty((max_tiles,), dtype=torch.int32, device=device)
                 q8_in = pre_q8_in if skip_q else torch.empty((q8_128_moe_bytes(M, H),), dtype=torch.uint8, device=device)
-                inter_bf16 = torch.empty((T, I), dtype=torch.bfloat16, device=device)
-                q8_inter = torch.empty((q8_128_moe_bytes(T, I),), dtype=torch.uint8, device=device)
+                inter_bf16 = torch.empty((T, inter_dim), dtype=torch.bfloat16, device=device)
+                q8_inter = torch.empty((q8_128_moe_bytes(T, inter_dim),), dtype=torch.uint8, device=device)
                 down_slot = torch.empty((T, H), dtype=torch.bfloat16, device=device)
                 op_moe_ptq1_0_b4b10_decode_bf16(
                     x_c, self.w13_q26, self.w13_scales, self.w2_q26, self.w2_scales,
@@ -522,16 +522,16 @@ class PTQ1MoE:
                 M >= 128
                 and self.use_fwht128
                 and self.signs_down is not None
-                and (I % 128 == 0)
+                and (inter_dim % 128 == 0)
                 and (H % 128 == 0)
-                and (I // 128 <= 11)
+                and (inter_dim // 128 <= 11)
             )
             inter_sorted = (
                 torch.empty((1,), dtype=torch.bfloat16, device=device)
                 if use_v6_fused
-                else torch.empty((T, I), dtype=torch.bfloat16, device=device)
+                else torch.empty((T, inter_dim), dtype=torch.bfloat16, device=device)
             )
-            q8_inter_tc = torch.empty((q8_128_moe_bytes(T, I),), dtype=torch.uint8, device=device)
+            q8_inter_tc = torch.empty((q8_128_moe_bytes(T, inter_dim),), dtype=torch.uint8, device=device)
             down_slot = torch.empty((M, H), dtype=torch.float32, device=device)
             op_moe_ptq1_0_b4b10_prefill_v35_bf16(
                 x_c, self.w13_q26, self.w13_scales, self.w2_q26, self.w2_scales,
@@ -552,8 +552,8 @@ class PTQ1MoE:
             tile_start = torch.empty((T,), dtype=torch.int32, device=device) if M > 1 else torch.empty((1,), dtype=torch.int32, device=device)
             tile_len = torch.empty((T,), dtype=torch.int32, device=device) if M > 1 else torch.empty((1,), dtype=torch.int32, device=device)
             q8_in = pre_q8_in if skip_q else torch.empty((q8_128_moe_bytes(M, H),), dtype=torch.uint8, device=device)
-            inter_bf16 = torch.empty((T, I), dtype=torch.bfloat16, device=device)
-            q8_inter = torch.empty((q8_128_moe_bytes(T, I),), dtype=torch.uint8, device=device)
+            inter_bf16 = torch.empty((T, inter_dim), dtype=torch.bfloat16, device=device)
+            q8_inter = torch.empty((q8_128_moe_bytes(T, inter_dim),), dtype=torch.uint8, device=device)
             down_slot = torch.empty((T, H), dtype=torch.bfloat16, device=device)
             op_moe_ptq1_0_grouped_decode_bf16(
                 x_c, self.w13_bank, self.w2_bank, ids_c, wts_c,
@@ -569,9 +569,9 @@ class PTQ1MoE:
             inter_bf16 = (
                 torch.empty((1,), dtype=torch.bfloat16, device=device)
                 if self.decode_w13_mode == 2
-                else torch.empty((M * K_top, I), dtype=torch.bfloat16, device=device)
+                else torch.empty((M * K_top, inter_dim), dtype=torch.bfloat16, device=device)
             )
-            q8_inter = torch.empty((q8_128_moe_bytes(M * K_top, I),), dtype=torch.uint8, device=device)
+            q8_inter = torch.empty((q8_128_moe_bytes(M * K_top, inter_dim),), dtype=torch.uint8, device=device)
             down_slot = (
                 torch.empty((M * K_top, H), dtype=torch.bfloat16, device=device)
                 if self.decode_w2_mode in (1, 2, 3, 9, 13)
@@ -590,7 +590,7 @@ class PTQ1MoE:
         bm = prefill_bm if prefill_bm is not None else (16 if M <= 320 else 32)
         flags = DEFAULT_PREFILL_V35_FLAGS if prefill_v35_flags is None else int(prefill_v35_flags)
         T = M * K_top
-        if flags > 0 and (H // 128) <= 24 and (I // 128) <= 16:
+        if flags > 0 and (H // 128) <= 24 and (inter_dim // 128) <= 16:
             if flags & 4:
                 raise ValueError("prefill_v35_flags bit 4 (atomic reduce) is not supported on legacy B0 layout")
             use_adapt = bool(flags & 2)
@@ -608,8 +608,8 @@ class PTQ1MoE:
             t32_start = torch.empty((max_t32,), dtype=torch.int32, device=device)
             t32_len = torch.empty((max_t32,), dtype=torch.int32, device=device)
             q8_in_tc = pre_q8_in if skip_q else torch.empty((q8_128_moe_bytes(M, H),), dtype=torch.uint8, device=device)
-            inter_sorted = torch.empty((T, I), dtype=torch.bfloat16, device=device)
-            q8_inter_tc = torch.empty((q8_128_moe_bytes(T, I),), dtype=torch.uint8, device=device)
+            inter_sorted = torch.empty((T, inter_dim), dtype=torch.bfloat16, device=device)
+            q8_inter_tc = torch.empty((q8_128_moe_bytes(T, inter_dim),), dtype=torch.uint8, device=device)
             reduce_buf = torch.empty((T, H), dtype=torch.bfloat16, device=device)
             op_moe_ptq1_0_prefill_v35_bf16(
                 x_c, self.w13_bank, self.w2_bank, ids_c, wts_c,
@@ -627,8 +627,8 @@ class PTQ1MoE:
         tile_start = torch.empty((max_tiles,), dtype=torch.int32, device=device)
         tile_len = torch.empty((max_tiles,), dtype=torch.int32, device=device)
         q8_in_tc = pre_q8_in if skip_q else torch.empty((q8_128_moe_bytes(M, H),), dtype=torch.uint8, device=device)
-        inter_sorted = torch.empty((T, I), dtype=torch.bfloat16, device=device)
-        q8_inter_tc = torch.empty((q8_128_moe_bytes(T, I),), dtype=torch.uint8, device=device)
+        inter_sorted = torch.empty((T, inter_dim), dtype=torch.bfloat16, device=device)
+        q8_inter_tc = torch.empty((q8_128_moe_bytes(T, inter_dim),), dtype=torch.uint8, device=device)
         down_slot = torch.empty((T, H), dtype=torch.bfloat16, device=device)
         op_moe_ptq1_0_prefill_bf16(
             x_c, self.w13_bank, self.w2_bank, ids_c, wts_c,
