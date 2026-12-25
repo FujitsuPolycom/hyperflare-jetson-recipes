@@ -76,6 +76,7 @@ from .pool import (
     ContinuationPool,
     DEFAULT_DRAFT_GLOBAL_RING_LEN,
     DRAFT_KV_MODES,
+    KV_MODES,
     continuation_layout,
     page_bytes,
 )
@@ -103,6 +104,20 @@ class Inkling2MiniParameters(RecipeParameters):
         help=(
             "omit the Q4_0 vision encoder and reject images; frees ~185 MB ViT weights + "
             "~50 MiB vision4096 scratch (~110 KV pages -> ~52k-54k KV tokens on 8 GB Jetson)"
+        ),
+    )
+
+    kv_mode: str = param(
+        "k4v8",
+        flag="--kv-mode",
+        group="advanced options",
+        metavar="MODE",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help=(
+            "trunk global & local SWA KV cache format: 'k4v8' (default: K4_int4 + FP8-V, 200 B/head-tok) "
+            "or 'k4v4' (group-16 INT4 + FP8 e4m3 scales for both K and V, 144 B/head-tok, -28.0% trunk KV; "
+            "DSpark draft KV remains k4v8)"
         ),
     )
 
@@ -243,6 +258,10 @@ class Inkling2MiniParameters(RecipeParameters):
                 )
         elif resolved.vision is not None and resolved.vision.language_model_only and resolved.enable_vision:
             resolved = replace(resolved, enable_vision=False)
+        if resolved.kv_mode not in KV_MODES:
+            raise UsageError(
+                f"unsupported --kv-mode {resolved.kv_mode!r}; expected one of {KV_MODES}"
+            )
         if resolved.moe_weight_layout not in (None, "b0", "b4b_10"):
             raise UsageError(
                 f"unsupported --moe-weight-layout {resolved.moe_weight_layout!r}; expected 'b0' or 'b4b_10'"
@@ -289,7 +308,11 @@ class Inkling2MiniParameters(RecipeParameters):
     def adjust_rank_costs(self, costs, context):
         costs = super().adjust_rank_costs(costs, context)
         chunk = context.root.prefill_chunk
-        extra_ring_bytes = 40 * (local_prefill_rows(chunk) - 128) * 1600
+        trunk_tok_bytes = 1152 if self.kv_mode == "k4v4" else 1600
+        base_ring_len = 1024 + 128
+        ring_len = 1024 + local_prefill_rows(chunk)
+        trunk_page_delta = 8 * PAGE_TOKENS * (trunk_tok_bytes - 1600)
+        extra_ring_bytes = 40 * (ring_len * trunk_tok_bytes - base_ring_len * 1600) + trunk_page_delta
         extra_graph_bytes = 0
         if chunk >= 1024:
             extra_graph_bytes = 48 << 20
@@ -302,20 +325,20 @@ class Inkling2MiniParameters(RecipeParameters):
             extra_graph_bytes = 16 << 20
         if int(self.embed_gpu_cache_slots) > 0:
             extra_graph_bytes += embed_gpu_cache_bytes(int(self.embed_gpu_cache_slots), 2304)
-        page_delta = 0
+        page_delta = trunk_page_delta
         if context.root.speculation is not None:
             mode = self.draft_kv_mode
             draft_page_layer_bytes = PAGE_TOKENS * 8 * (64 + 8 + 128)  # 204,800 B per K4V8 DSpark layer
             ring_local_len = 1024
             if mode == "swa_ring":
                 # Move 2 local DSpark layers out of global pages (-409.6 KB/page) into per-row ring (+2*ring_local_len*1600 - 409.6 KB).
-                page_delta = -2 * draft_page_layer_bytes
+                page_delta += -2 * draft_page_layer_bytes
                 extra_ring_bytes += 2 * ring_local_len * 1600 - 2 * draft_page_layer_bytes
             elif mode == "ring_all":
                 # Move all 3 DSpark layers out of global pages (-614.4 KB/page) into per-row rings.
                 chunk_pages = (chunk + PAGE_TOKENS - 1) // PAGE_TOKENS
                 ring_global_len = max(int(self.draft_global_ring_len), ring_local_len, chunk_pages * PAGE_TOKENS)
-                page_delta = -3 * draft_page_layer_bytes
+                page_delta += -3 * draft_page_layer_bytes
                 extra_ring_bytes += (2 * ring_local_len + ring_global_len) * 1600 - 3 * draft_page_layer_bytes
         if extra_ring_bytes == 0 and extra_graph_bytes == 0 and page_delta == 0:
             return costs
@@ -808,6 +831,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     warm = _warmup_stream(device)
     _seed_warmup_workspaces(warm, device)
 
+    kv_mode = str(config.parameters.kv_mode)
     moe_layout = config.parameters.moe_weight_layout
     moe_b4_m2_imad = int(config.parameters.moe_b4_m2_imad)
     offload_embed_disk = bool(config.parameters.offload_embed_disk)
@@ -839,6 +863,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     slots = request_capacity(config.max_active)
     layout = continuation_layout(
         cfg,
+        kv_mode=kv_mode,
         prefill_chunk=config.prefill_chunk_size,
         dspark=dspark_enabled,
         draft_kv_mode=draft_kv_mode,
@@ -851,6 +876,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     total_memory = torch.cuda.mem_get_info(device)[1]
     bytes_per_page = page_bytes(
         cfg,
+        kv_mode=kv_mode,
         dspark=dspark_enabled,
         draft_kv_mode=draft_kv_mode,
         prefill_chunk=config.prefill_chunk_size,
@@ -870,12 +896,13 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     max_spec_tokens = max((b * w for b, w in spec_shapes), default=0)
     completion_tokens = config.completion_token_capacity
 
-    with phase(progress, "Allocate Inkling-2-Mini K4V8 KV + local ring + sconv state"):
+    with phase(progress, f"Allocate Inkling-2-Mini {kv_mode.upper()} KV + local ring + sconv state"):
         pool = ContinuationPool.for_model(
             cfg,
             state_rows + 1,
             pages,
             device,
+            kv_mode=kv_mode,
             prefill_chunk=config.prefill_chunk_size,
             dspark=dspark_enabled,
             draft_kv_mode=draft_kv_mode,
@@ -968,6 +995,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         "vision_features": FEATURES if vision_enabled else 0,
         "contract": "inkling2_mini.sm87.v6_q4_vision" if vision_enabled else "inkling2_mini.sm87.text.v5_k4v8_tc_opt",
     }
+    if kv_mode != "k4v8":
+        identity_payload["kv_mode"] = kv_mode
     if weights.layers and weights.layers[0].w13_q26 is not None:
         identity_payload["moe_weight_layout"] = "b4b_10"
         identity_payload["moe_b4_m2_imad"] = int(weights.moe_b4_m2_imad)

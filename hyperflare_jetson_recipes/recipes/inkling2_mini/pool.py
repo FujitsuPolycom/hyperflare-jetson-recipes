@@ -16,8 +16,25 @@ from hyperflare_jetson_recipes.components.fa2_sm87 import k4v8_layer_bytes
 
 from .config import DEFAULT_PREFILL_CHUNK, Inkling2MiniConfig, PAGE_TOKENS
 
+KV_MODES = ("k4v8", "k4v4")
 DRAFT_KV_MODES = ("paged", "swa_ring", "ring_all")
 DEFAULT_DRAFT_GLOBAL_RING_LEN = 2048
+
+
+def k4v4_layer_bytes(page_size: int, num_kv_heads: int, head_dim: int) -> int:
+    """Byte footprint of one K4V4 layer in a packed uint8 buffer (K4 + K_sf + V4 + V_sf)."""
+    q4_plane = page_size * num_kv_heads * (head_dim // 2)
+    sf_plane = page_size * num_kv_heads * (head_dim // 16)
+    return 2 * (q4_plane + sf_plane)
+
+
+def trunk_kv_layer_bytes(page_size: int, num_kv_heads: int, head_dim: int, *, kv_mode: str = "k4v8") -> int:
+    """Byte footprint of one trunk KV layer under ``kv_mode`` ('k4v8' or 'k4v4')."""
+    if kv_mode == "k4v8":
+        return k4v8_layer_bytes(page_size, num_kv_heads, head_dim)
+    if kv_mode == "k4v4":
+        return k4v4_layer_bytes(page_size, num_kv_heads, head_dim)
+    raise ValueError(f"Unsupported kv_mode {kv_mode!r}; expected one of {KV_MODES}")
 
 
 @dataclass(frozen=True)
@@ -119,16 +136,42 @@ def _k4v8_codec_fields(
     return fields
 
 
+def _k4v4_codec_fields(
+    buffer: str,
+    base_offset: int,
+    n_layers: int,
+    seq_tokens: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> list[dict[str, int | str]]:
+    """Emit per-plane CodecFields (K4=BYTES, KSF=BYTES, V4=BYTES, VSF=BYTES) for packed K4V4 layers."""
+    k_plane = seq_tokens * num_kv_heads * (head_dim // 2)
+    ksf_plane = seq_tokens * num_kv_heads * (head_dim // 16)
+    v_plane = seq_tokens * num_kv_heads * (head_dim // 2)
+    vsf_plane = seq_tokens * num_kv_heads * (head_dim // 16)
+    layer_bytes = k_plane + ksf_plane + v_plane + vsf_plane
+    b_enc = int(c.CodecEncoding.BYTES)
+    fields: list[dict[str, int | str]] = []
+    for i in range(n_layers):
+        off = base_offset + i * layer_bytes
+        fields.append(dict(buffer=buffer, offset=off, length=k_plane, encoding=b_enc))
+        fields.append(dict(buffer=buffer, offset=off + k_plane, length=ksf_plane, encoding=b_enc))
+        fields.append(dict(buffer=buffer, offset=off + k_plane + ksf_plane, length=v_plane, encoding=b_enc))
+        fields.append(dict(buffer=buffer, offset=off + k_plane + ksf_plane + v_plane, length=vsf_plane, encoding=b_enc))
+    return fields
+
+
 def page_specs(
     config: Inkling2MiniConfig,
     *,
+    kv_mode: str = "k4v8",
     dspark: bool = False,
     draft_kv_mode: str = "paged",
     prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
     draft_global_ring_len: int = DEFAULT_DRAFT_GLOBAL_RING_LEN,
 ):
-    """Yield global K4V8 KV for all 8 trunk global visits, plus optional paged DSpark draft KV."""
-    trunk_layer_bytes = k4v8_layer_bytes(PAGE_TOKENS, config.num_kv_heads, config.head_dim)
+    """Yield global K4V8/K4V4 KV for all 8 trunk global visits, plus optional paged K4V8 DSpark draft KV."""
+    trunk_layer_bytes = trunk_kv_layer_bytes(PAGE_TOKENS, config.num_kv_heads, config.head_dim, kv_mode=kv_mode)
     yield "global_kv", (config.num_global_visits * trunk_layer_bytes,)
     if dspark:
         dl = draft_kv_layout(
@@ -148,6 +191,7 @@ def page_specs(
 def page_bytes(
     config: Inkling2MiniConfig,
     *,
+    kv_mode: str = "k4v8",
     dspark: bool = False,
     draft_kv_mode: str = "paged",
     prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
@@ -157,6 +201,7 @@ def page_bytes(
         shape[0]
         for _, shape in page_specs(
             config,
+            kv_mode=kv_mode,
             dspark=dspark,
             draft_kv_mode=draft_kv_mode,
             prefill_chunk=prefill_chunk,
@@ -168,18 +213,19 @@ def page_bytes(
 def continuation_layout(
     config: Inkling2MiniConfig,
     *,
+    kv_mode: str = "k4v8",
     prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
     dspark: bool = False,
     draft_kv_mode: str = "paged",
     draft_global_ring_len: int = DEFAULT_DRAFT_GLOBAL_RING_LEN,
 ) -> StateLayout:
-    """Per-request continuation state: 40 local K4V8 KV rings, 48x4 sconv histories, partial pages, optional DSpark rings & RNN context."""
+    """Per-request continuation state: 40 local K4V8/K4V4 KV rings, 48x4 sconv histories, partial pages, optional DSpark rings & RNN context."""
     ring_len = config.ring_len(prefill_chunk)
     n_visits = len(config.visits)
     n_local = config.num_local_visits
     kv_width = config.num_kv_heads * config.head_dim
     hist_len = config.sconv_kernel_size - 1
-    local_layer_bytes = k4v8_layer_bytes(ring_len, config.num_kv_heads, config.head_dim)
+    local_layer_bytes = trunk_kv_layer_bytes(ring_len, config.num_kv_heads, config.head_dim, kv_mode=kv_mode)
 
     regions = [
         ("local_kv", (n_local, local_layer_bytes), torch.uint8),
@@ -204,6 +250,7 @@ def continuation_layout(
         regions.append(("draft_rnn_context", (config.hidden,), torch.bfloat16))
     for name, shape in page_specs(
         config,
+        kv_mode=kv_mode,
         dspark=dspark,
         draft_kv_mode=draft_kv_mode,
         prefill_chunk=prefill_chunk,
@@ -224,6 +271,7 @@ class ContinuationPool(StateStorage):
     ring_len: int
     visit_to_global: tuple[int, ...]
     visit_to_local: tuple[int, ...]
+    kv_mode: str = "k4v8"
     dspark: bool = False
     draft_kv: DraftKVLayout = DraftKVLayout(mode="paged")
 
@@ -235,6 +283,7 @@ class ContinuationPool(StateStorage):
         pages: int,
         device: torch.device,
         *,
+        kv_mode: str = "k4v8",
         prefill_chunk: int = DEFAULT_PREFILL_CHUNK,
         dspark: bool = False,
         draft_kv_mode: str = "paged",
@@ -244,6 +293,8 @@ class ContinuationPool(StateStorage):
         maximum_rows: int | None = None,
         backed_slots: int | None = None,
     ) -> ContinuationPool:
+        if kv_mode not in KV_MODES:
+            raise ValueError(f"Unsupported kv_mode {kv_mode!r}; expected one of {KV_MODES}")
         dl = draft_kv_layout(
             config,
             prefill_chunk=prefill_chunk,
@@ -253,6 +304,7 @@ class ContinuationPool(StateStorage):
         )
         layout = continuation_layout(
             config,
+            kv_mode=kv_mode,
             prefill_chunk=prefill_chunk,
             dspark=dspark,
             draft_kv_mode=draft_kv_mode,
@@ -265,6 +317,7 @@ class ContinuationPool(StateStorage):
         regions = {}
         for name, shape in page_specs(
             config,
+            kv_mode=kv_mode,
             dspark=dspark,
             draft_kv_mode=draft_kv_mode,
             prefill_chunk=prefill_chunk,
@@ -299,6 +352,7 @@ class ContinuationPool(StateStorage):
             ring_len=config.ring_len(prefill_chunk),
             visit_to_global=tuple(v2g),
             visit_to_local=tuple(v2l),
+            kv_mode=kv_mode,
             dspark=dspark,
             draft_kv=dl,
         )
@@ -326,7 +380,9 @@ class ContinuationPool(StateStorage):
         return ()
 
     def kv_caches(self, visit: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        """Return (k_cache, ksf_cache, v_cache, ring_len) for logical visit (ring_len=0 for global paged)."""
+        """Return (k_cache, ksf_cache, v_cache, ring_len) for logical visit in K4V8 mode (ring_len=0 for global paged)."""
+        if self.kv_mode != "k4v8":
+            raise ValueError(f"kv_caches requires kv_mode='k4v8', got {self.kv_mode!r}; use kv_caches_k4v4")
         Hkv = self.config.num_kv_heads
         D = self.config.head_dim
         g_idx = self.visit_to_global[visit]
@@ -348,6 +404,33 @@ class ContinuationPool(StateStorage):
         vv = v[:, k_plane + ksf_plane :].unflatten(1, (self.ring_len, Hkv, D))
         return k, ksf, vv, self.ring_len
 
+    def kv_caches_k4v4(self, visit: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Return (k_cache, ksf_cache, v_cache, vsf_cache, ring_len) for logical visit in K4V4 mode."""
+        if self.kv_mode != "k4v4":
+            raise ValueError(f"kv_caches_k4v4 requires kv_mode='k4v4', got {self.kv_mode!r}")
+        Hkv = self.config.num_kv_heads
+        D = self.config.head_dim
+        g_idx = self.visit_to_global[visit]
+        if g_idx >= 0:
+            layer_bytes = k4v4_layer_bytes(PAGE_TOKENS, Hkv, D)
+            q4_plane = PAGE_TOKENS * Hkv * (D // 2)
+            sf_plane = PAGE_TOKENS * Hkv * (D // 16)
+            v = self.pages["global_kv"].view(-1, self.config.num_global_visits, layer_bytes)[:, g_idx]
+            k = v[:, :q4_plane].unflatten(1, (PAGE_TOKENS, Hkv, D // 2))
+            ksf = v[:, q4_plane : q4_plane + sf_plane].unflatten(1, (PAGE_TOKENS, Hkv, D // 16))
+            v4 = v[:, q4_plane + sf_plane : 2 * q4_plane + sf_plane].unflatten(1, (PAGE_TOKENS, Hkv, D // 2))
+            vsf = v[:, 2 * q4_plane + sf_plane :].unflatten(1, (PAGE_TOKENS, Hkv, D // 16))
+            return k, ksf, v4, vsf, 0
+        l_idx = self.visit_to_local[visit]
+        q4_plane = self.ring_len * Hkv * (D // 2)
+        sf_plane = self.ring_len * Hkv * (D // 16)
+        v = self.region("local_kv")[:, l_idx]
+        k = v[:, :q4_plane].unflatten(1, (self.ring_len, Hkv, D // 2))
+        ksf = v[:, q4_plane : q4_plane + sf_plane].unflatten(1, (self.ring_len, Hkv, D // 16))
+        v4 = v[:, q4_plane + sf_plane : 2 * q4_plane + sf_plane].unflatten(1, (self.ring_len, Hkv, D // 2))
+        vsf = v[:, 2 * q4_plane + sf_plane :].unflatten(1, (self.ring_len, Hkv, D // 16))
+        return k, ksf, v4, vsf, self.ring_len
+
     def kv_sconv_histories(self, visit: int) -> tuple[torch.Tensor, torch.Tensor]:
         buf = self.region("kv_sconv")
         return buf[:, visit, 0], buf[:, visit, 1]
@@ -357,19 +440,21 @@ class ContinuationPool(StateStorage):
         return buf[:, visit, 0], buf[:, visit, 1]
 
     def codec_layout(self, regions, buffers) -> dict:
-        """Declare lossless ZKV1/GKV1 CodecLayout separating K4, KSF, FP8-V, and BF16 sconv planes."""
+        """Declare lossless ZKV1/GKV1 CodecLayout separating K4, KSF, FP8-V/V4+VSF, and BF16 sconv planes."""
         cfg = self.config
+        trunk_mode = getattr(self, "kv_mode", "k4v8")
+        trunk_fields_fn = _k4v4_codec_fields if trunk_mode == "k4v4" else _k4v8_codec_fields
         dl = getattr(self, "draft_kv", None)
         if dl is None and cfg.draft is not None:
             dl = DraftKVLayout(mode="paged", paged_layers=tuple(range(cfg.draft.num_layers)))
         fields: list[dict[str, int | str]] = []
         for r in sorted(self.layout.regions, key=lambda item: item.offset):
             if r.name == "local_kv":
-                fields.extend(_k4v8_codec_fields(
+                fields.extend(trunk_fields_fn(
                     "state_pool", int(r.offset), cfg.num_local_visits, self.ring_len, cfg.num_kv_heads, cfg.head_dim,
                 ))
             elif r.name == "global_kv":
-                fields.extend(_k4v8_codec_fields(
+                fields.extend(trunk_fields_fn(
                     "state_pool", int(r.offset), cfg.num_global_visits, PAGE_TOKENS, cfg.num_kv_heads, cfg.head_dim,
                 ))
             elif r.name == "draft_kv" and cfg.draft is not None:
@@ -399,7 +484,7 @@ class ContinuationPool(StateStorage):
                 continue
             name = region["storage"]["buffer"]
             if name == "cache.global_kv":
-                fields.extend(_k4v8_codec_fields(
+                fields.extend(trunk_fields_fn(
                     name, 0, cfg.num_global_visits, PAGE_TOKENS, cfg.num_kv_heads, cfg.head_dim,
                 ))
             elif name == "cache.draft_kv" and cfg.draft is not None:

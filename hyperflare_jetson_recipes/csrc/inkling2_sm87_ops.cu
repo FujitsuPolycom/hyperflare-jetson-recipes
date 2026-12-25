@@ -1932,7 +1932,31 @@ __global__ void inkling2_rmsnorm_bf16_kernel(
 // ---------------------------------------------------------------------------
 // 8. Fused Graph-Node & Cubin-Reduction Kernels (SM87 Zero-Waste)
 // ---------------------------------------------------------------------------
-// Single-launch fused Q(strided from qg) + Rel clip+logscale + K4_int4 + FP8-V write (vectorized uint2/float4/uint32_t).
+__device__ __forceinline__ void quantize_store_k4_vec4_lane(
+    float s0, float s1, float s2, float s3,
+    int lane, uint8_t * __restrict__ q4_dst, uint8_t * __restrict__ sf_dst
+) {
+    float amax = fmaxf(fmaxf(fabsf(s0), fabsf(s1)), fmaxf(fabsf(s2), fabsf(s3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
+    const uint8_t sf_fp8 = float_to_fp8_e4m3(amax * (1.0f / 7.5f));
+    const float sf_q = fp8_e4m3_to_float(sf_fp8);
+    const float inv_sf = (sf_q > 0.0f) ? (1.0f / sf_q) : 0.0f;
+    const uint8_t n0 = quantize_k4_int4_val(s0, inv_sf);
+    const uint8_t n1 = quantize_k4_int4_val(s1, inv_sf);
+    const uint8_t n2 = quantize_k4_int4_val(s2, inv_sf);
+    const uint8_t n3 = quantize_k4_int4_val(s3, inv_sf);
+    const uint16_t pk2 = static_cast<uint16_t>(
+        static_cast<uint32_t>(n0 | (n1 << 4)) | (static_cast<uint32_t>(n2 | (n3 << 4)) << 8)
+    );
+    reinterpret_cast<uint16_t *>(q4_dst)[lane] = pk2;
+    if ((lane & 3) == 0) {
+        sf_dst[lane >> 2] = sf_fp8;
+    }
+}
+
+// Single-launch fused Q(strided from qg) + Rel clip+logscale + K4_int4 + (FP8-V or V4_int4) write.
+template <bool V_IS_INT4 = false>
 __launch_bounds__(128, 6)
 __global__ void inkling2_qkv_prep_write_k4v8_fused_kernel(
     const __nv_bfloat16 * __restrict__ qg_in,   // [T, qg_stride] (Q occupies [0..H_q*128))
@@ -1945,7 +1969,7 @@ __global__ void inkling2_qkv_prep_write_k4v8_fused_kernel(
     __nv_bfloat16 * __restrict__ rel_out,       // [T, H_q, 16]
     uint8_t * __restrict__ k_cache,             // [outer, inner, H_kv, 64]
     uint8_t * __restrict__ ksf_cache,           // [outer, inner, H_kv, 8]
-    uint8_t * __restrict__ v_cache,             // [outer, inner, H_kv, 128]
+    uint8_t * __restrict__ v_cache,             // [outer, inner, H_kv, 128 or 64]
     const int64_t * __restrict__ positions,     // [T]
     const int32_t * __restrict__ req_of_tok,    // [T]
     const int32_t * __restrict__ state_rows,    // [B]
@@ -1965,7 +1989,9 @@ __global__ void inkling2_qkv_prep_write_k4v8_fused_kernel(
     const bool use_log_scale,
     const float log_floor,
     const float log_alpha,
-    const float eps
+    const float eps,
+    uint8_t * __restrict__ vsf_cache = nullptr,
+    const int64_t vsf_row_stride = 0
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2047,33 +2073,22 @@ __global__ void inkling2_qkv_prep_write_k4v8_fused_kernel(
         const int64_t slot_h = inner_pos * H_kv + kh;
         uint8_t * kd = k_cache + outer_idx * k_row_stride + slot_h * 64;
         uint8_t * ksfd = ksf_cache + outer_idx * ksf_row_stride + slot_h * 8;
-        uint8_t * vd = v_cache + outer_idx * v_row_stride + slot_h * 128;
 
         // Exact K4_int4 group-16 quantization (4 contiguous lanes = 16 elements = 1 group, 100% bit-exact!)
-        const float s0 = k01.x * k_mul, s1 = k01.y * k_mul, s2 = k23.x * k_mul, s3 = k23.y * k_mul;
-        float amax = fmaxf(fmaxf(fabsf(s0), fabsf(s1)), fmaxf(fabsf(s2), fabsf(s3)));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
-        const uint8_t sf_fp8 = float_to_fp8_e4m3(amax * (1.0f / 7.5f));
-        const float sf_q = fp8_e4m3_to_float(sf_fp8);
-        const float inv_sf = (sf_q > 0.0f) ? (1.0f / sf_q) : 0.0f;
-        const uint8_t n0 = quantize_k4_int4_val(s0, inv_sf);
-        const uint8_t n1 = quantize_k4_int4_val(s1, inv_sf);
-        const uint8_t n2 = quantize_k4_int4_val(s2, inv_sf);
-        const uint8_t n3 = quantize_k4_int4_val(s3, inv_sf);
-        const uint16_t pk2 = static_cast<uint16_t>(
-            static_cast<uint32_t>(n0 | (n1 << 4)) | (static_cast<uint32_t>(n2 | (n3 << 4)) << 8)
-        );
-        reinterpret_cast<uint16_t *>(kd)[lane] = pk2;
-        if ((lane & 3) == 0) {
-            ksfd[lane >> 2] = sf_fp8;
-        }
+        quantize_store_k4_vec4_lane(k01.x * k_mul, k01.y * k_mul, k23.x * k_mul, k23.y * k_mul, lane, kd, ksfd);
 
-        const uint32_t vpk = static_cast<uint32_t>(float_to_fp8_e4m3(v01.x * v_inv))
-                           | (static_cast<uint32_t>(float_to_fp8_e4m3(v01.y * v_inv)) << 8)
-                           | (static_cast<uint32_t>(float_to_fp8_e4m3(v23.x * v_inv)) << 16)
-                           | (static_cast<uint32_t>(float_to_fp8_e4m3(v23.y * v_inv)) << 24);
-        reinterpret_cast<uint32_t *>(vd)[lane] = vpk;
+        if constexpr (V_IS_INT4) {
+            uint8_t * vd = v_cache + outer_idx * v_row_stride + slot_h * 64;
+            uint8_t * vsfd = vsf_cache + outer_idx * vsf_row_stride + slot_h * 8;
+            quantize_store_k4_vec4_lane(v01.x * v_inv, v01.y * v_inv, v23.x * v_inv, v23.y * v_inv, lane, vd, vsfd);
+        } else {
+            uint8_t * vd = v_cache + outer_idx * v_row_stride + slot_h * 128;
+            const uint32_t vpk = static_cast<uint32_t>(float_to_fp8_e4m3(v01.x * v_inv))
+                               | (static_cast<uint32_t>(float_to_fp8_e4m3(v01.y * v_inv)) << 8)
+                               | (static_cast<uint32_t>(float_to_fp8_e4m3(v23.x * v_inv)) << 16)
+                               | (static_cast<uint32_t>(float_to_fp8_e4m3(v23.y * v_inv)) << 24);
+            reinterpret_cast<uint32_t *>(vd)[lane] = vpk;
+        }
     }
 }
 
@@ -3513,7 +3528,7 @@ void inkling2_attn_prefill_k4v8(
         kern<<<grid, W * 32, SMEM, stream>>>(
             qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,
             H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
-            (int)window_size, rel_extent, (float)qk_scale, qgp
+            (int)window_size, rel_extent, (float)qk_scale, qgp, nullptr, 0
         );
     } else {
         constexpr int W = 4;
@@ -3532,7 +3547,7 @@ void inkling2_attn_prefill_k4v8(
         kern<<<grid, W * 32, SMEM, stream>>>(
             qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,
             H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
-            (int)window_size, rel_extent, (float)qk_scale, qgp
+            (int)window_size, rel_extent, (float)qk_scale, qgp, nullptr, 0
         );
     }
 }
@@ -3606,7 +3621,182 @@ void inkling2_attn_verify_k4v8(
             qp, relp, rpbp, sp, kp, ksfp, vp, srowp, startp, lenp, cuqp, ptp,
             pop, pmlp,
             H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
-            (int)window_size, rel_extent, launch_splits, launch_splits, launch_splits, (float)qk_scale
+            (int)window_size, rel_extent, launch_splits, launch_splits, launch_splits, (float)qk_scale,
+            nullptr, 0
+        );
+    };
+    if (max_q_len <= 2) {
+        launch_m7(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{});
+    } else if (max_q_len <= 4) {
+        launch_m7(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{});
+    } else if (max_q_len <= 6) {
+        launch_m7(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::true_type{}, std::false_type{});
+    } else {
+        launch_m7(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{});
+    }
+    inkling2_sm87::inkling2_attn_verify_merge_v2_kernel<<<(T * H_q + 3) / 4, 128, 0, stream>>>(
+        pop, pmlp, cuqp, reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
+        T, B, H_q, launch_splits
+    );
+}
+
+void inkling2_attn_prefill_k4v4(
+    torch::Tensor q, torch::Tensor rel, torch::Tensor rpb_rows, torch::Tensor sinks,
+    torch::Tensor k_cache, torch::Tensor ksf_cache, torch::Tensor v_cache, torch::Tensor vsf_cache,
+    torch::Tensor state_rows, torch::Tensor starts, torch::Tensor lengths,
+    torch::Tensor cu_seqlens_q, torch::Tensor page_table,
+    torch::Tensor out,
+    int64_t ring_len, int64_t window_size, int64_t max_q_len, double qk_scale,
+    c10::optional<torch::Tensor> qg_gate_opt = c10::nullopt
+) {
+    ensure_fp8_lut_initialized();
+    const int B = (int)lengths.size(0);
+    const int H_q = (int)q.size(1);
+    const int H_kv = (int)k_cache.size(2);
+    TORCH_CHECK(H_q == H_kv * 3, "Inkling-2-Mini GQA requires H_q == 3 * H_kv");
+    TORCH_CHECK(sinks.dtype() == torch::kBFloat16);
+    TORCH_CHECK(k_cache.size(3) == 64 && v_cache.size(3) == 64 && ksf_cache.size(3) == 8 && vsf_cache.size(3) == 8);
+    const int max_pages = (int)page_table.size(1);
+    const int rel_extent = (int)rpb_rows.size(0);
+    const int64_t k_row_stride = k_cache.stride(0);
+    const int64_t ksf_row_stride = ksf_cache.stride(0);
+    const int64_t v_row_stride = v_cache.stride(0);
+    const int64_t vsf_row_stride = vsf_cache.stride(0);
+    const int64_t sink_stride = sinks.stride(0);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+    const int T = (int)q.size(0);
+    if (T == 0 || B == 0 || max_q_len == 0) return;
+    const int total_q_rows = (int)max_q_len * 3;
+    const auto * qp   = reinterpret_cast<const __nv_bfloat16 *>(q.data_ptr());
+    const auto * rp   = reinterpret_cast<const __nv_bfloat16 *>(rel.data_ptr());
+    const auto * rpbp = reinterpret_cast<const __nv_bfloat16 *>(rpb_rows.data_ptr());
+    const auto * sp   = reinterpret_cast<const __nv_bfloat16 *>(sinks.data_ptr());
+    const auto * kc   = k_cache.data_ptr<uint8_t>();
+    const auto * ksf  = ksf_cache.data_ptr<uint8_t>();
+    const auto * vc   = v_cache.data_ptr<uint8_t>();
+    const auto * vsf  = vsf_cache.data_ptr<uint8_t>();
+    const auto * srp  = state_rows.data_ptr<int32_t>();
+    const auto * stp  = starts.data_ptr<int32_t>();
+    const auto * lnp  = lengths.data_ptr<int32_t>();
+    const auto * cup  = cu_seqlens_q.data_ptr<int32_t>();
+    const auto * ptp  = page_table.data_ptr<int32_t>();
+    auto * op         = reinterpret_cast<__nv_bfloat16 *>(out.data_ptr());
+    const __nv_bfloat16 * qgp = (qg_gate_opt.has_value() && qg_gate_opt->defined())
+        ? reinterpret_cast<const __nv_bfloat16 *>(qg_gate_opt->data_ptr())
+        : nullptr;
+
+    using inkling2_sm87::AttentionKV;
+    if (max_q_len > 128) {
+        constexpr int W = 8;
+        constexpr int BK = 64;
+        constexpr int Q_ROWS = W * 16;
+        dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
+        constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK, true>);
+        auto kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 1, AttentionKV::Generic, true>;
+        if (ring_len == 0 && window_size == 0) {
+            kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 1, AttentionKV::Paged, true>;
+        } else if (ring_len >= BK && window_size > 0) {
+            kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 1, AttentionKV::Ring, true>;
+        }
+        inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
+        kern<<<grid, W * 32, SMEM, stream>>>(
+            qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,
+            H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
+            (int)window_size, rel_extent, (float)qk_scale, qgp, vsf, vsf_row_stride
+        );
+    } else {
+        constexpr int W = 4;
+        constexpr int BK = 32;
+        constexpr int Q_ROWS = W * 16;
+        dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
+        constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK, true>);
+        auto kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 2, AttentionKV::Generic, true>;
+        if (ring_len == 0 && window_size == 0) {
+            kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 2, AttentionKV::Paged, true>;
+        } else if (ring_len >= BK && window_size > 0) {
+            kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 2, AttentionKV::Ring, true>;
+        }
+        inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
+        kern<<<grid, W * 32, SMEM, stream>>>(
+            qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,
+            H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
+            (int)window_size, rel_extent, (float)qk_scale, qgp, vsf, vsf_row_stride
+        );
+    }
+}
+
+void inkling2_attn_verify_k4v4(
+    torch::Tensor q, torch::Tensor rel, torch::Tensor rpb_rows, torch::Tensor sinks,
+    torch::Tensor k_cache, torch::Tensor ksf_cache, torch::Tensor v_cache, torch::Tensor vsf_cache,
+    torch::Tensor state_rows, torch::Tensor starts, torch::Tensor lengths,
+    torch::Tensor cu_seqlens_q, torch::Tensor page_table,
+    torch::Tensor partial_o, torch::Tensor partial_ml, torch::Tensor out,
+    int64_t ring_len, int64_t window_size, int64_t max_q_len, int64_t num_splits, double qk_scale
+) {
+    ensure_fp8_lut_initialized();
+    const int T = (int)q.size(0);
+    const int B = (int)lengths.size(0);
+    const int H_q = (int)q.size(1);
+    const int H_kv = (int)k_cache.size(2);
+    TORCH_CHECK(H_q == H_kv * 3, "Inkling-2-Mini GQA requires H_q == 3 * H_kv");
+    TORCH_CHECK(sinks.dtype() == torch::kBFloat16);
+    TORCH_CHECK(num_splits >= 1);
+    TORCH_CHECK(k_cache.size(3) == 64 && v_cache.size(3) == 64 && ksf_cache.size(3) == 8 && vsf_cache.size(3) == 8);
+    const int max_pages = (int)page_table.size(1);
+    const int rel_extent = (int)rpb_rows.size(0);
+    const int64_t k_row_stride = k_cache.stride(0);
+    const int64_t ksf_row_stride = ksf_cache.stride(0);
+    const int64_t v_row_stride = v_cache.stride(0);
+    const int64_t vsf_row_stride = vsf_cache.stride(0);
+    const int64_t sink_stride = sinks.stride(0);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (T == 0 || B == 0 || max_q_len == 0) return;
+    const auto * qp     = reinterpret_cast<const __nv_bfloat16 *>(q.data_ptr());
+    const auto * relp   = reinterpret_cast<const __nv_bfloat16 *>(rel.data_ptr());
+    const auto * rpbp   = reinterpret_cast<const __nv_bfloat16 *>(rpb_rows.data_ptr());
+    const auto * sp     = reinterpret_cast<const __nv_bfloat16 *>(sinks.data_ptr());
+    const auto * kp     = k_cache.data_ptr<uint8_t>();
+    const auto * ksfp   = ksf_cache.data_ptr<uint8_t>();
+    const auto * vp     = v_cache.data_ptr<uint8_t>();
+    const auto * vsfp   = vsf_cache.data_ptr<uint8_t>();
+    const auto * srowp  = state_rows.data_ptr<int32_t>();
+    const auto * startp = starts.data_ptr<int32_t>();
+    const auto * lenp   = lengths.data_ptr<int32_t>();
+    const auto * cuqp   = cu_seqlens_q.data_ptr<int32_t>();
+    const auto * ptp    = page_table.data_ptr<int32_t>();
+    float * pop         = partial_o.data_ptr<float>();
+    auto * pmlp         = reinterpret_cast<float2 *>(partial_ml.data_ptr());
+
+    const int target_splits = (max_q_len <= 4) ? 2 : 4;
+    const int launch_splits = (partial_o.is_contiguous() && partial_ml.is_contiguous() && num_splits >= target_splits)
+        ? target_splits : (int)num_splits;
+    auto launch_m7 = [&](auto tag_bq, auto tag_qw, auto tag_kw, auto tag_a2, auto tag_tp) {
+        constexpr int BQ = decltype(tag_bq)::value;
+        constexpr int QW = decltype(tag_qw)::value;
+        constexpr int KW = decltype(tag_kw)::value;
+        constexpr bool A2 = decltype(tag_a2)::value;
+        constexpr bool TP = decltype(tag_tp)::value;
+        using Smem = inkling2_sm87::VerifyV35SmemLayout<3, BQ, QW, KW, A2, TP, true>;
+        constexpr int SMEM = (int)sizeof(Smem);
+        using inkling2_sm87::AttentionKV;
+        auto kern = inkling2_sm87::inkling2_attn_verify_k4v8_v35_kernel<3, BQ, QW, KW, 2, A2, TP, AttentionKV::Generic, true>;
+        if constexpr (BQ <= 4 && QW == 1 && KW == 4 && A2 && !TP) {
+            if (ring_len == 0 && window_size == 0) {
+                kern = inkling2_sm87::inkling2_attn_verify_k4v8_v35_kernel<3, BQ, QW, KW, 2, A2, TP, AttentionKV::Paged, true>;
+            } else if (ring_len >= KW * Smem::BK && window_size > 0) {
+                kern = inkling2_sm87::inkling2_attn_verify_k4v8_v35_kernel<3, BQ, QW, KW, 2, A2, TP, AttentionKV::Ring, true>;
+            }
+        }
+        inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
+        dim3 grid((unsigned)((max_q_len + BQ - 1) / BQ), (unsigned)H_kv, (unsigned)(B * launch_splits));
+        kern<<<grid, QW * KW * 32, SMEM, stream>>>(
+            qp, relp, rpbp, sp, kp, ksfp, vp, srowp, startp, lenp, cuqp, ptp,
+            pop, pmlp,
+            H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
+            (int)window_size, rel_extent, launch_splits, launch_splits, launch_splits, (float)qk_scale,
+            vsfp, vsf_row_stride
         );
     };
     if (max_q_len <= 2) {
@@ -3707,7 +3897,8 @@ void inkling2_qkv_prep_write_k4v8_fused(
     const int64_t v_row_stride = v_cache.stride(0);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const int n_warps = T * (H_q + H_kv);
-    inkling2_qkv_prep_write_k4v8_fused_kernel<<<(n_warps + 3) / 4, 128, 0, stream>>>(
+    if (n_warps == 0) return;
+    inkling2_qkv_prep_write_k4v8_fused_kernel<false><<<(n_warps + 3) / 4, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(qg_in.data_ptr()),
         q_scale.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16 *>(rel_in.data_ptr()),
@@ -3723,6 +3914,52 @@ void inkling2_qkv_prep_write_k4v8_fused(
         k_row_stride, ksf_row_stride, v_row_stride,
         (float)qk_threshold, (float)rel_threshold,
         use_log_scale, (float)log_floor, (float)log_alpha, (float)eps
+    );
+}
+
+void inkling2_qkv_prep_write_k4v4_fused(
+    torch::Tensor qg_in, torch::Tensor q_scale,
+    torch::Tensor rel_in, torch::Tensor rel_scale,
+    torch::Tensor k_in, torch::Tensor v_in,
+    torch::Tensor q_out, torch::Tensor rel_out,
+    torch::Tensor k_cache, torch::Tensor ksf_cache, torch::Tensor v_cache, torch::Tensor vsf_cache,
+    torch::Tensor positions, torch::Tensor req_of_tok,
+    torch::Tensor state_rows, torch::Tensor page_table,
+    int64_t ring_len,
+    double qk_threshold, double rel_threshold,
+    bool use_log_scale, double log_floor, double log_alpha, double eps
+) {
+    ensure_fp8_lut_initialized();
+    const int T = (int)q_out.size(0);
+    const int H_q = (int)q_out.size(1);
+    const int H_kv = (int)k_in.size(1);
+    const int64_t qg_stride = qg_in.stride(0);
+    const int64_t rel_stride = rel_in.stride(0);
+    const int max_pages = (int)page_table.size(1);
+    const int64_t k_row_stride = k_cache.stride(0);
+    const int64_t ksf_row_stride = ksf_cache.stride(0);
+    const int64_t v_row_stride = v_cache.stride(0);
+    const int64_t vsf_row_stride = vsf_cache.stride(0);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int n_warps = T * (H_q + H_kv);
+    if (n_warps == 0) return;
+    inkling2_qkv_prep_write_k4v8_fused_kernel<true><<<(n_warps + 3) / 4, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16 *>(qg_in.data_ptr()),
+        q_scale.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16 *>(rel_in.data_ptr()),
+        rel_scale.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16 *>(k_in.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(v_in.data_ptr()),
+        reinterpret_cast<__nv_bfloat16 *>(q_out.data_ptr()),
+        reinterpret_cast<__nv_bfloat16 *>(rel_out.data_ptr()),
+        k_cache.data_ptr<uint8_t>(), ksf_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+        positions.data_ptr<int64_t>(), req_of_tok.data_ptr<int32_t>(),
+        state_rows.data_ptr<int32_t>(), page_table.data_ptr<int32_t>(),
+        T, H_q, H_kv, qg_stride, rel_stride, max_pages, (int)ring_len,
+        k_row_stride, ksf_row_stride, v_row_stride,
+        (float)qk_threshold, (float)rel_threshold,
+        use_log_scale, (float)log_floor, (float)log_alpha, (float)eps,
+        vsf_cache.data_ptr<uint8_t>(), vsf_row_stride
     );
 }
 
@@ -4138,6 +4375,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("ring_len"), py::arg("window_size"), py::arg("max_q_len"), py::arg("qk_scale"),
           py::arg("qg_gate") = c10::nullopt);
     m.def("inkling2_attn_verify_k4v8", &inkling2_attn_verify_k4v8, "SM87 K4V8 Inkling-2 verify Split-K attention");
+    m.def("inkling2_qkv_prep_write_k4v4_fused", &inkling2_qkv_prep_write_k4v4_fused, "Single-launch strided Q+Rel+K4V4 write");
+    m.def("inkling2_attn_prefill_k4v4", &inkling2_attn_prefill_k4v4, "SM87 K4V4 Inkling-2 prefill attention",
+          py::arg("q"), py::arg("rel"), py::arg("rpb_rows"), py::arg("sinks"),
+          py::arg("k_cache"), py::arg("ksf_cache"), py::arg("v_cache"), py::arg("vsf_cache"),
+          py::arg("state_rows"), py::arg("starts"), py::arg("lengths"),
+          py::arg("cu_seqlens_q"), py::arg("page_table"), py::arg("out"),
+          py::arg("ring_len"), py::arg("window_size"), py::arg("max_q_len"), py::arg("qk_scale"),
+          py::arg("qg_gate") = c10::nullopt);
+    m.def("inkling2_attn_verify_k4v4", &inkling2_attn_verify_k4v4, "SM87 K4V4 Inkling-2 verify Split-K attention");
     m.def("inkling2_topk8_router", &inkling2_topk8_router, "FP32 Top-8 sigmoid+bias router",
           py::arg("logits"), py::arg("bias"), py::arg("topk_ids"), py::arg("topk_weights"), py::arg("route_scale"), py::arg("d_active_m") = c10::nullopt);
     m.def("inkling2_bf16_router_topk8", &inkling2_bf16_router_topk8, "Fused BF16xFP32 Top-8 router",
