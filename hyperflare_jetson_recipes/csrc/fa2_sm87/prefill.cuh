@@ -168,6 +168,7 @@ struct BatchPrefillPagedParams {
   size_t k_sf_stride_page;
   size_t k_sf_stride_n;
   size_t k_sf_stride_h;
+  size_t k_sf_row_stride;
   IdType* q_indptr;
   DTypeO* o;
   float* lse;
@@ -388,8 +389,8 @@ template <typename KTraits, typename SmemStorage, typename IdType>
 __device__ __forceinline__ void page_produce_k_sf(
     SmemStorage* smem_storage, const uint8_t* sf_ptr, uint32_t packed_page_iter_base,
     uint32_t packed_kv_bound, uint32_t kv_head_idx, size_t sf_stride_page, size_t sf_stride_h,
-    size_t sf_stride_n, const uint_fastdiv& page_size, const IdType* indices, uint32_t kv_idx_base,
-    uint32_t kv_len, uint32_t warp_idx, uint32_t lane_idx) {
+    size_t sf_stride_n, size_t sf_row_stride, const uint_fastdiv& page_size, const IdType* indices,
+    uint32_t kv_idx_base, uint32_t kv_len, uint32_t warp_idx, uint32_t lane_idx) {
   if constexpr (is_4bit_v<typename KTraits::DTypeK>) {
     constexpr uint32_t SF_COLS = KTraits::HEAD_DIM / K4_SF_VEC_SIZE;
     constexpr uint32_t CTA_TILE_KV = KTraits::CTA_TILE_KV;
@@ -413,8 +414,12 @@ __device__ __forceinline__ void page_produce_k_sf(
       page_size.divmod(packed_block_iter, page_iter, entry_idx);
       const size_t page_idx =
           static_cast<size_t>(packed_block_iter < packed_kv_bound ? __ldg(indices + page_iter) : 0);
+      const size_t sf_base_off =
+          (sf_row_stride != 0)
+              ? ((page_idx >> 16) * sf_row_stride + (page_idx & 0xFFFFu) * sf_stride_page)
+              : (page_idx * sf_stride_page);
       const size_t sf_gmem_offset =
-          page_idx * sf_stride_page + entry_idx * sf_stride_n + kv_head_idx * sf_stride_h + sf_smem_col;
+          sf_base_off + entry_idx * sf_stride_n + kv_head_idx * sf_stride_h + sf_smem_col;
       cp_async::pred_load_32b<SharedMemFillMode::kNoFill>(
           reinterpret_cast<uint32_t*>(sf_smem + flat_byte),
           reinterpret_cast<const uint32_t*>(sf_ptr + sf_gmem_offset), in_bounds);
@@ -954,7 +959,7 @@ __device__ __forceinline__ void write_o_reg_gmem(
 }  // namespace detail
 
 template <bool SAME_KV_STRIDES, typename KTraits, typename Params>
-__global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVCacheKernel(
+__global__ __launch_bounds__(KTraits::NUM_THREADS, (KTraits::NUM_THREADS <= 128) ? 2 : 1) void BatchPrefillWithPagedKVCacheKernel(
     const __grid_constant__ Params params) {
   using DTypeQ = typename Params::DTypeQ;
   using DTypeK = typename Params::DTypeK;
@@ -1103,8 +1108,9 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVC
                                           thr_local_kv_offset_k, chunk_size, warp_idx, lane_idx);
   detail::page_produce_k_sf<KTraits>(&smem_storage, params.maybe_k_cache_sf, packed_page_iter_base,
                                      packed_kv_bound, kv_head_idx, params.k_sf_stride_page,
-                                     params.k_sf_stride_h, params.k_sf_stride_n, paged_kv.page_size,
-                                     paged_kv.indices, 0, chunk_size, warp_idx, lane_idx);
+                                     params.k_sf_stride_h, params.k_sf_stride_n,
+                                     params.k_sf_row_stride, paged_kv.page_size, paged_kv.indices,
+                                     0, chunk_size, warp_idx, lane_idx);
   cp_async::commit_group();
 
   if constexpr (SAME_KV_STRIDES) {
@@ -1172,9 +1178,9 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVC
                                             chunk_size, warp_idx, lane_idx);
     detail::page_produce_k_sf<KTraits>(&smem_storage, params.maybe_k_cache_sf, packed_page_iter_base,
                                        packed_kv_bound, kv_head_idx, params.k_sf_stride_page,
-                                       params.k_sf_stride_h, params.k_sf_stride_n, paged_kv.page_size,
-                                       paged_kv.indices, (iter + 1u) * CTA_TILE_KV, chunk_size,
-                                       warp_idx, lane_idx);
+                                       params.k_sf_stride_h, params.k_sf_stride_n,
+                                       params.k_sf_row_stride, paged_kv.page_size, paged_kv.indices,
+                                       (iter + 1u) * CTA_TILE_KV, chunk_size, warp_idx, lane_idx);
     cp_async::commit_group();
     cp_async::wait_group<1>();
     block.sync();
@@ -1242,7 +1248,7 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVC
 }
 
 template <typename KTraits, typename Params>
-__global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKVCacheKernel(
+__global__ __launch_bounds__(KTraits::NUM_THREADS, (KTraits::NUM_THREADS <= 128) ? 2 : 1) void BatchPrefillWithRaggedKVCacheKernel(
     const __grid_constant__ Params params) {
   using DTypeQ = typename Params::DTypeQ;
   using DTypeKV = typename Params::DTypeK;
@@ -1518,19 +1524,29 @@ cudaError_t launch_paged_fa2(Params params, typename Params::DTypeO* tmp_v, floa
   const int num_ctas_per_sm =
       (max_smem_per_sm >= static_cast<int>(2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV))) ? 2 : 1;
   const int max_smem_per_tb = std::min(max_smem_per_sm / num_ctas_per_sm, max_smem_per_block_optin);
-  const uint32_t max_mma_kv_reg = 8u / NUM_MMA_Q;
+  constexpr uint32_t kMaxMmaKVReg = 8u / NUM_MMA_Q;
+  const uint32_t max_mma_kv_reg = kMaxMmaKVReg;
   const int max_mma_kv_smem = (max_smem_per_tb - static_cast<int>(kFixedSmem)) /
                               static_cast<int>(kKVSmemPerMmaKV);
   if (max_mma_kv_smem < 1) return cudaErrorInvalidConfiguration;
   const uint32_t max_mma_kv = std::min(static_cast<uint32_t>(max_mma_kv_smem), max_mma_kv_reg);
+  constexpr uint32_t kMaxMmaKVArch =
+      (HEAD_DIM == 256u) ? ((CTA_TILE_Q == 16u) ? 1u : 2u)
+      : (HEAD_DIM == 128u) ? ((CTA_TILE_Q == 64u) ? 4u : 2u)
+      : (CTA_TILE_Q == 16u) ? 4u
+      : 8u;
+  constexpr uint32_t kMaxMmaKV = (kMaxMmaKVArch < kMaxMmaKVReg) ? kMaxMmaKVArch : kMaxMmaKVReg;
 
-  constexpr bool kValid8 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 8u,
+  constexpr bool kValid8 = (kMaxMmaKV >= 8u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 8u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid4 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 4u,
+  constexpr bool kValid4 = (kMaxMmaKV >= 4u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 4u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid2 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 2u,
+  constexpr bool kValid2 = (kMaxMmaKV >= 2u) &&
+                           !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 2u,
                                          NUM_MMA_D, NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeK,
                                          DTypeV, DTypeO, IdType>::IsInvalid();
   constexpr bool kValid1 = !KernelTraits<MASK_MODE, USE_SLIDING_WINDOW, CTA_TILE_Q, NUM_MMA_Q, 1u,
@@ -1641,19 +1657,29 @@ cudaError_t launch_ragged_fa2(Params params, typename Params::DTypeO* tmp_v, flo
   const int num_ctas_per_sm =
       (max_smem_per_sm >= static_cast<int>(2 * (kFixedSmem + kKVSmemPerMmaKV))) ? 2 : 1;
   const int max_smem_per_tb = std::min(max_smem_per_sm / num_ctas_per_sm, max_smem_per_block_optin);
-  const uint32_t max_mma_kv_reg = 8u / NUM_MMA_Q;
+  constexpr uint32_t kMaxMmaKVReg = 8u / NUM_MMA_Q;
+  const uint32_t max_mma_kv_reg = kMaxMmaKVReg;
   const int max_mma_kv_smem = (max_smem_per_tb - static_cast<int>(kFixedSmem)) /
                               static_cast<int>(kKVSmemPerMmaKV);
   if (max_mma_kv_smem < 1) return cudaErrorInvalidConfiguration;
   const uint32_t max_mma_kv = std::min(static_cast<uint32_t>(max_mma_kv_smem), max_mma_kv_reg);
+  constexpr uint32_t kMaxMmaKVArch =
+      (HEAD_DIM == 256u) ? ((CTA_TILE_Q == 16u) ? 1u : 2u)
+      : (HEAD_DIM == 128u) ? ((CTA_TILE_Q == 64u) ? 4u : 2u)
+      : (CTA_TILE_Q == 16u) ? 4u
+      : 8u;
+  constexpr uint32_t kMaxMmaKV = (kMaxMmaKVArch < kMaxMmaKVReg) ? kMaxMmaKVArch : kMaxMmaKVReg;
 
-  constexpr bool kValid8 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 8u, NUM_MMA_D,
+  constexpr bool kValid8 = (kMaxMmaKV >= 8u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 8u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid4 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 4u, NUM_MMA_D,
+  constexpr bool kValid4 = (kMaxMmaKV >= 4u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 4u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
-  constexpr bool kValid2 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 2u, NUM_MMA_D,
+  constexpr bool kValid2 = (kMaxMmaKV >= 2u) &&
+                           !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 2u, NUM_MMA_D,
                                          NUM_WARPS_Q, NUM_WARPS_KV, DTypeQ, DTypeKV, DTypeKV,
                                          DTypeO, IdType>::IsInvalid();
   constexpr bool kValid1 = !KernelTraits<MASK_MODE, false, CTA_TILE_Q, NUM_MMA_Q, 1u, NUM_MMA_D,

@@ -7,8 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import lru_cache
+import importlib
 import math
+import os
 from pathlib import Path
+import platform
 
 import torch
 from torch.utils.cpp_extension import load as load_cpp_extension
@@ -33,7 +36,14 @@ _KV_MODE_BY_NAME = {
 
 @lru_cache(maxsize=1)
 def _fa2_sm87_ext():
+    try:
+        return importlib.import_module("hyperflare_fa2_sm87_cuda")
+    except ImportError:
+        pass
     csrc_dir = Path(__file__).resolve().parents[1] / "csrc" / "fa2_sm87"
+    extra_cuda_cflags = ["-O3", "--use_fast_math", "-std=c++20"]
+    if platform.machine().lower() in ("aarch64", "arm64") or "aarch64" in os.environ.get("CXX", "").lower():
+        extra_cuda_cflags.append("-Xcompiler=-mno-outline-atomics")
     return load_cpp_extension(
         name="hyperflare_fa2_sm87_cuda",
         sources=[
@@ -45,7 +55,7 @@ def _fa2_sm87_ext():
             str(csrc_dir / "fa2_sm87_ragged.cu"),
         ],
         extra_include_paths=[str(csrc_dir)],
-        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++20"],
+        extra_cuda_cflags=extra_cuda_cflags,
         verbose=False,
     )
 
@@ -185,6 +195,82 @@ def _fa2_sm87_paged_plan_kernel(
         while row_cursor < TOTAL_NUM_ROWS:
             row_cursor += 1
             tl.store(merge_indptr_ptr + row_cursor, o_cursor)
+
+    for i in range(PADDED_BATCH_SIZE):
+        tl.store(valid_mask_ptr + i, (i < cta_cursor).to(tl.uint8))
+
+
+@triton.jit
+def _fa2_sm87_ring_plan_kernel(
+    state_rows_ptr, seqlens_ptr, cu_ptr,
+    qo_indptr_ptr,
+    kv_indptr_ptr,
+    kv_indices_ptr,
+    kv_last_len_ptr,
+    req_idx_ptr,
+    qo_tile_ptr,
+    kv_tile_ptr,
+    o_indptr_ptr,
+    kv_chunk_ptr,
+    total_rows_ptr,
+    merge_indptr_ptr,
+    valid_mask_ptr,
+    BATCH_SIZE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    RING_PAGES: tl.constexpr,
+    GQA_GROUP: tl.constexpr,
+    CTA_TILE_Q: tl.constexpr,
+    PADDED_BATCH_SIZE: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+):
+    for b in range(BATCH_SIZE + 1):
+        tl.store(qo_indptr_ptr + b, tl.load(cu_ptr + b))
+    actual_total_rows = tl.load(cu_ptr + BATCH_SIZE)
+    tl.store(total_rows_ptr, actual_total_rows)
+
+    kv_cursor = 0
+    tl.store(kv_indptr_ptr + 0, 0)
+    for b in range(BATCH_SIZE):
+        seqlen = tl.load(seqlens_ptr + b)
+        q_len = tl.load(cu_ptr + b + 1) - tl.load(cu_ptr + b)
+        sr = tl.load(state_rows_ptr + b)
+        if (seqlen > 0) & (q_len > 0) & (sr >= 0):
+            kv_start = tl.maximum(0, seqlen - (q_len + WINDOW_LEFT))
+            start_page = kv_start // PAGE_SIZE
+            eff_len = seqlen - start_page * PAGE_SIZE
+            n_pages = (eff_len + PAGE_SIZE - 1) // PAGE_SIZE
+            last_len = ((eff_len - 1) % PAGE_SIZE) + 1
+        else:
+            start_page = 0
+            n_pages = 0
+            last_len = 0
+        sr_hi = sr << 16
+        for j in range(n_pages):
+            ring_p = (start_page + j) % RING_PAGES
+            tl.store(kv_indices_ptr + kv_cursor + j, sr_hi | ring_p)
+        kv_cursor += n_pages
+        tl.store(kv_indptr_ptr + b + 1, kv_cursor)
+        tl.store(kv_last_len_ptr + b, last_len)
+
+    tl.store(kv_chunk_ptr, 2147483647)
+
+    cta_cursor = 0
+    o_cursor = 0
+    tl.store(o_indptr_ptr + 0, 0)
+    for b in range(BATCH_SIZE):
+        q_len = tl.load(cu_ptr + b + 1) - tl.load(cu_ptr + b)
+        n_pages = tl.load(kv_indptr_ptr + b + 1) - tl.load(kv_indptr_ptr + b)
+        if (q_len > 0) & (n_pages > 0):
+            num_tiles_q = (q_len * GQA_GROUP + CTA_TILE_Q - 1) // CTA_TILE_Q
+        else:
+            num_tiles_q = 0
+        for qt in range(num_tiles_q):
+            tl.store(req_idx_ptr + cta_cursor, b)
+            tl.store(qo_tile_ptr + cta_cursor, qt)
+            tl.store(kv_tile_ptr + cta_cursor, 0)
+            cta_cursor += 1
+        o_cursor += q_len
+        tl.store(o_indptr_ptr + b + 1, o_cursor)
 
     for i in range(PADDED_BATCH_SIZE):
         tl.store(valid_mask_ptr + i, (i < cta_cursor).to(tl.uint8))
@@ -371,6 +457,36 @@ def _op_fa2_sm87_paged_run_packed_lse(
     )
 
 
+@torch.library.custom_op("bonsai::fa2_sm87_paged_run_ring_packed_lse", mutates_args=("output", "lse", "float_buf"))
+def _op_fa2_sm87_paged_run_ring_packed_lse(
+    q: torch.Tensor,
+    ring_cache_u8: torch.Tensor,
+    local_layer_idx: int,
+    ring_pages: int,
+    page_size: int,
+    num_kv_heads: int,
+    head_dim: int,
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    int_buf: torch.Tensor,
+    float_buf: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    kv_last_len: torch.Tensor,
+    plan_info: Sequence[int],
+    kv_mode: int,
+    causal: bool,
+    window_left: int,
+    sm_scale: float,
+) -> None:
+    _fa2_sm87_ext().paged_run_ring_packed(
+        q, ring_cache_u8, local_layer_idx, ring_pages, page_size, num_kv_heads, head_dim,
+        output, lse, int_buf, float_buf, qo_indptr, kv_indptr, kv_indices, kv_last_len,
+        list(plan_info), kv_mode, causal, window_left, sm_scale,
+    )
+
+
 @torch.library.custom_op("bonsai::fa2_sm87_ragged_bf16_run", mutates_args=("output", "float_buf"))
 def _op_fa2_sm87_ragged_bf16_run(
     q: torch.Tensor,
@@ -438,6 +554,31 @@ def op_fused_dflash_context_kv_write_packed_k4v8(
     _fa2_sm87_ext().fused_dflash_context_kv_write_packed_k4v8(
         kv_all, k_norm_all, cos_buf, sin_buf, slots, kv_cache_u8,
         num_layers, num_kv_heads, page_size, eps, use_e2m1,
+    )
+
+
+@torch.library.custom_op(
+    "bonsai::fused_dflash_context_kv_write_ring_k4v8",
+    mutates_args=("ring_cache_u8",),
+)
+def op_fused_dflash_context_kv_write_ring_k4v8(
+    kv_all: torch.Tensor,
+    k_norm_all: torch.Tensor,
+    cos_buf: torch.Tensor,
+    sin_buf: torch.Tensor,
+    state_rows: torch.Tensor,
+    positions: torch.Tensor,
+    ring_cache_u8: torch.Tensor,
+    num_layers: int,
+    ring_pages: int,
+    num_kv_heads: int,
+    page_size: int,
+    eps: float,
+    use_e2m1: bool = False,
+) -> None:
+    _fa2_sm87_ext().fused_dflash_context_kv_write_ring_k4v8(
+        kv_all, k_norm_all, cos_buf, sin_buf, state_rows, positions, ring_cache_u8,
+        num_layers, ring_pages, num_kv_heads, page_size, eps, use_e2m1,
     )
 
 
@@ -621,6 +762,77 @@ class FA2SM87PagedAttention:
             self.plan_device(page_table, cache_seqlens, cu_seqlens_q)
         _op_fa2_sm87_paged_run_packed_lse(
             q, kv_cache_u8, layer_idx, num_layers, self.page_size, self.num_kv_heads, self.head_dim_qk,
+            output, lse, self._int_buf, self._float_buf,
+            self.qo_indptr_buf, self.paged_kv_indptr_buf,
+            self.paged_kv_indices_buf, self.paged_kv_last_page_len_buf,
+            self.plan_info, self.kv_mode, self.causal, self.window_left, self.sm_scale,
+        )
+        return output, lse
+
+    def plan_ring_device(
+        self,
+        state_rows: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        *,
+        ring_pages: int,
+    ) -> None:
+        if self.split_kv:
+            raise ValueError("FA2SM87PagedAttention.plan_ring_device requires disable_split_kv=True")
+        if self.window_left < 0:
+            raise ValueError("FA2SM87PagedAttention.plan_ring_device requires non-negative window_left")
+        ib = self._int_buf
+        req_idx = ib[self.request_indices_offset : self.request_indices_offset + 4 * self.padded_batch_size].view(torch.int32)
+        qo_tile = ib[self.qo_tile_indices_offset : self.qo_tile_indices_offset + 4 * self.padded_batch_size].view(torch.int32)
+        kv_tile = ib[self.kv_tile_indices_offset : self.kv_tile_indices_offset + 4 * self.padded_batch_size].view(torch.int32)
+        o_indptr = ib[self.o_indptr_offset : self.o_indptr_offset + 4 * (self.batch_size + 1)].view(torch.int32)
+        kv_chunk = ib[self.kv_chunk_size_ptr_offset : self.kv_chunk_size_ptr_offset + 4].view(torch.int32)
+        total_rows = ib[self.total_num_rows_offset : self.total_num_rows_offset + 4].view(torch.int32)
+        valid_mask = ib[self.block_valid_mask_offset : self.block_valid_mask_offset + self.padded_batch_size]
+        torch.library.wrap_triton(_fa2_sm87_ring_plan_kernel)[(1,)](
+            state_rows.to(torch.int32).contiguous(),
+            cache_seqlens,
+            cu_seqlens_q,
+            self.qo_indptr_buf,
+            self.paged_kv_indptr_buf,
+            self.paged_kv_indices_buf,
+            self.paged_kv_last_page_len_buf,
+            req_idx,
+            qo_tile,
+            kv_tile,
+            o_indptr,
+            kv_chunk,
+            total_rows,
+            o_indptr,
+            valid_mask,
+            BATCH_SIZE=self.batch_size,
+            PAGE_SIZE=self.page_size,
+            RING_PAGES=int(ring_pages),
+            GQA_GROUP=self.num_qo_heads // self.num_kv_heads,
+            CTA_TILE_Q=self.cta_tile_q,
+            PADDED_BATCH_SIZE=self.padded_batch_size,
+            WINDOW_LEFT=self.window_left,
+            num_warps=1,
+        )
+
+    def run_ring_packed_lse(
+        self,
+        q: torch.Tensor,
+        ring_cache_u8: torch.Tensor,
+        local_layer_idx: int,
+        ring_pages: int,
+        state_rows: torch.Tensor,
+        cache_seqlens: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        output: torch.Tensor,
+        lse: torch.Tensor,
+        *,
+        already_planned: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not already_planned:
+            self.plan_ring_device(state_rows, cache_seqlens, cu_seqlens_q, ring_pages=ring_pages)
+        _op_fa2_sm87_paged_run_ring_packed_lse(
+            q, ring_cache_u8, local_layer_idx, ring_pages, self.page_size, self.num_kv_heads, self.head_dim_qk,
             output, lse, self._int_buf, self._float_buf,
             self.qo_indptr_buf, self.paged_kv_indptr_buf,
             self.paged_kv_indices_buf, self.paged_kv_last_page_len_buf,

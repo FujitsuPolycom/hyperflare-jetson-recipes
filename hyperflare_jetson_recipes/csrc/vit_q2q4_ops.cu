@@ -72,33 +72,33 @@ __global__ void q2_k16_dequant_bf16_kernel(
     const float d = (float)(sm & 0xFu) * d_sb;
     const float m = (float)((int)(sm >> 4) - 7) * m_sb;
 
-    const __nv_bfloat16 lut[4] = {
-        __float2bfloat16(m),
-        __float2bfloat16(m + d),
-        __float2bfloat16(m + 2.0f * d),
-        __float2bfloat16(m + 3.0f * d),
+    const uint64_t b0 = (uint64_t)__bfloat16_as_ushort(__float2bfloat16(m));
+    const uint64_t b1 = (uint64_t)__bfloat16_as_ushort(__float2bfloat16(m + d));
+    const uint64_t b2 = (uint64_t)__bfloat16_as_ushort(__float2bfloat16(m + 2.0f * d));
+    const uint64_t b3 = (uint64_t)__bfloat16_as_ushort(__float2bfloat16(m + 3.0f * d));
+    const uint64_t lut64 = b0 | (b1 << 16) | (b2 << 32) | (b3 << 48);
+    auto pick_u16 = [&](uint32_t code) -> uint32_t {
+        return (uint32_t)((lut64 >> (code * 16u)) & 0xFFFFu);
     };
 
     __nv_bfloat16 * dst = out + row * K_out + col;
     if (col + 16 <= K_out && (((uintptr_t)dst & 15u) == 0u)) {
         uint4 v0, v1;
-        __nv_bfloat16 * p0 = reinterpret_cast<__nv_bfloat16 *>(&v0);
-        __nv_bfloat16 * p1 = reinterpret_cast<__nv_bfloat16 *>(&v1);
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            p0[k] = lut[(w >> (2 * k)) & 3u];
-        }
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            p1[k] = lut[(w >> (16 + 2 * k)) & 3u];
-        }
+        v0.x = pick_u16((w >>  0) & 3u) | (pick_u16((w >>  2) & 3u) << 16);
+        v0.y = pick_u16((w >>  4) & 3u) | (pick_u16((w >>  6) & 3u) << 16);
+        v0.z = pick_u16((w >>  8) & 3u) | (pick_u16((w >> 10) & 3u) << 16);
+        v0.w = pick_u16((w >> 12) & 3u) | (pick_u16((w >> 14) & 3u) << 16);
+        v1.x = pick_u16((w >> 16) & 3u) | (pick_u16((w >> 18) & 3u) << 16);
+        v1.y = pick_u16((w >> 20) & 3u) | (pick_u16((w >> 22) & 3u) << 16);
+        v1.z = pick_u16((w >> 24) & 3u) | (pick_u16((w >> 26) & 3u) << 16);
+        v1.w = pick_u16((w >> 28) & 3u) | (pick_u16((w >> 30) & 3u) << 16);
         uint4 * dst_u4 = reinterpret_cast<uint4 *>(dst);
         dst_u4[0] = v0;
         dst_u4[1] = v1;
     } else {
         const int rem = (int)min((int64_t)16, K_out - col);
         for (int k = 0; k < rem; ++k) {
-            dst[k] = lut[(w >> (2 * k)) & 3u];
+            dst[k] = __ushort_as_bfloat16((uint16_t)pick_u16((w >> (2 * k)) & 3u));
         }
     }
 }

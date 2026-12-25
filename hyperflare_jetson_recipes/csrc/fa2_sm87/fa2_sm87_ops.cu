@@ -140,7 +140,7 @@ void launch_paged_common(
     torch::Tensor qo_indptr, torch::Tensor kv_indptr, torch::Tensor kv_indices,
     torch::Tensor kv_last_len, torch::Tensor output, c10::optional<torch::Tensor> maybe_lse,
     torch::Tensor int_buf, torch::Tensor float_buf, const std::vector<int64_t>& plan_info,
-    bool causal, int64_t window_left, double sm_scale) {
+    bool causal, int64_t window_left, double sm_scale, size_t row_stride = 0) {
   TORCH_CHECK(plan_info.size() == 15, "plan_info must have 15 elements");
   const int64_t batch_size = kv_indptr.size(0) - 1;
   const int64_t num_qo_heads = q.size(1);
@@ -155,11 +155,12 @@ void launch_paged_common(
       static_cast<uint32_t>(batch_size), reinterpret_cast<DTypeK*>(k_ptr),
       reinterpret_cast<DTypeV*>(v_ptr), k_stride_p, k_stride_n, k_stride_h,
       v_stride_p, v_stride_n, v_stride_h, kv_indices.data_ptr<int32_t>(),
-      kv_indptr.data_ptr<int32_t>(), kv_last_len.data_ptr<int32_t>());
+      kv_indptr.data_ptr<int32_t>(), kv_last_len.data_ptr<int32_t>(), row_stride);
   params.maybe_k_cache_sf = k_sf_ptr;
   params.k_sf_stride_page = ksf_stride_p;
   params.k_sf_stride_n = ksf_stride_n;
   params.k_sf_stride_h = ksf_stride_h;
+  params.k_sf_row_stride = row_stride;
   params.q_indptr = qo_indptr.data_ptr<int32_t>();
   params.o = reinterpret_cast<nv_bfloat16*>(output.data_ptr());
   params.lse = (maybe_lse.has_value() && maybe_lse.value().defined())
@@ -700,6 +701,156 @@ void fused_dflash_context_kv_write_packed_k4v8(
   }
 }
 
+// Run paged attention directly on per-state-row ring K4V8 buffers inside state_pool.
+// ring_cache_u8 has shape [state_rows, n_ring_layers, ring_pages, page_layer_bytes] (stride(0) = state_pool row_bytes).
+// kv_indices packs (state_row << 16) | ring_page.
+void fa2_sm87_paged_run_ring_packed(
+    torch::Tensor q, torch::Tensor ring_cache_u8, int64_t local_layer_idx, int64_t ring_pages,
+    int64_t page_size, int64_t num_kv_heads, int64_t head_dim, torch::Tensor output,
+    c10::optional<torch::Tensor> maybe_lse, torch::Tensor int_buf, torch::Tensor float_buf,
+    torch::Tensor qo_indptr, torch::Tensor kv_indptr, torch::Tensor kv_indices,
+    torch::Tensor kv_last_len, std::vector<int64_t> plan_info, int64_t kv_mode, bool causal,
+    int64_t window_left, double sm_scale) {
+  TORCH_CHECK(ring_cache_u8.dtype() == torch::kUInt8, "ring_cache_u8 must be uint8");
+  TORCH_CHECK(ring_cache_u8.size(0) <= 32768 && ring_pages > 0 && ring_pages <= 65535,
+              "ring geometry exceeds packed (state_row<<16 | ring_page) range");
+  TORCH_CHECK(kv_mode == KV_MODE_K4_INT4_V8 || kv_mode == KV_MODE_K4_E2M1_V8,
+              "ring_packed requires K4V8 kv_mode");
+  const size_t k_hd = static_cast<size_t>(head_dim / 2);
+  const size_t ksf_hd = static_cast<size_t>(head_dim / 16);
+  const size_t v_hd = static_cast<size_t>(head_dim);
+  const size_t k_plane = static_cast<size_t>(page_size) * num_kv_heads * k_hd;
+  const size_t ksf_plane = static_cast<size_t>(page_size) * num_kv_heads * ksf_hd;
+  const size_t v_plane = static_cast<size_t>(page_size) * num_kv_heads * v_hd;
+  const size_t page_bytes = k_plane + ksf_plane + v_plane;
+  const size_t row_stride = static_cast<size_t>(ring_cache_u8.stride(0));
+
+  uint8_t* base = ring_cache_u8.data_ptr<uint8_t>();
+  uint8_t* layer_base =
+      base + static_cast<size_t>(local_layer_idx) * static_cast<size_t>(ring_pages) * page_bytes;
+  uint8_t* k_ptr = layer_base;
+  uint8_t* ksf_ptr = layer_base + k_plane;
+  uint8_t* v_ptr = layer_base + k_plane + ksf_plane;
+
+  if (kv_mode == KV_MODE_K4_INT4_V8) {
+    launch_paged_common<k4_int4_t, __nv_fp8_e4m3, false>(
+        q, k_ptr, v_ptr, ksf_ptr, page_bytes, num_kv_heads * k_hd, k_hd, page_bytes,
+        num_kv_heads * v_hd, v_hd, page_bytes, num_kv_heads * ksf_hd, ksf_hd, num_kv_heads,
+        page_size, head_dim, qo_indptr, kv_indptr, kv_indices, kv_last_len, output, maybe_lse,
+        int_buf, float_buf, plan_info, causal, window_left, sm_scale, row_stride);
+  } else {
+    launch_paged_common<k4_e2m1_t, __nv_fp8_e4m3, false>(
+        q, k_ptr, v_ptr, ksf_ptr, page_bytes, num_kv_heads * k_hd, k_hd, page_bytes,
+        num_kv_heads * v_hd, v_hd, page_bytes, num_kv_heads * ksf_hd, ksf_hd, num_kv_heads,
+        page_size, head_dim, qo_indptr, kv_indptr, kv_indices, kv_last_len, output, maybe_lse,
+        int_buf, float_buf, plan_info, causal, window_left, sm_scale, row_stride);
+  }
+}
+
+// Fused DFlash2 context K/V norm + full-128 YaRN RoPE + per-state-row ring K4V8 writer.
+// ring_cache_base has shape [state_rows, num_layers, ring_pages, page_bytes] with row stride row_stride.
+template <bool USE_E2M1>
+__launch_bounds__(32, 8)
+__global__ void fused_dflash_context_kv_write_ring_k4v8_kernel(
+    const __nv_bfloat16* __restrict__ kv_all,   // [T, num_layers * 2 * num_kv_heads * 128]
+    const float* __restrict__ k_norm_all,       // [num_layers, 128]
+    const float* __restrict__ cos_buf,          // [T, 64]
+    const float* __restrict__ sin_buf,          // [T, 64]
+    const int64_t* __restrict__ state_rows,     // [T] (-1 for invalid)
+    const int64_t* __restrict__ positions,      // [T] (-1 for invalid)
+    uint8_t* __restrict__ ring_cache_base,      // [num_rows, num_layers, ring_pages, page_bytes]
+    size_t row_stride, int num_layers, int ring_pages, int num_kv_heads, int page_size, float eps) {
+  constexpr int HD = 128;
+  const int lh = blockIdx.x;
+  const int tok = blockIdx.y;
+  const int lane = threadIdx.x;
+
+  const int64_t sr = state_rows[tok];
+  const int64_t pos = positions[tok];
+  if (sr < 0 || pos < 0) return;
+
+  const int layer = lh / num_kv_heads;
+  const int hkv = lh - layer * num_kv_heads;
+
+  const int kv_w = num_kv_heads * HD;
+  const int layer_in_w = 2 * kv_w;
+  const __nv_bfloat16* k_src =
+      kv_all + (static_cast<int64_t>(tok) * num_layers + layer) * layer_in_w + hkv * HD;
+  const __nv_bfloat16* v_src = k_src + kv_w;
+  const float* knw = k_norm_all + static_cast<int64_t>(layer) * HD;
+
+  const size_t k_plane = static_cast<size_t>(page_size) * num_kv_heads * 64u;
+  const size_t ksf_plane = static_cast<size_t>(page_size) * num_kv_heads * 8u;
+  const size_t v_plane = static_cast<size_t>(page_size) * num_kv_heads * 128u;
+  const size_t page_bytes = k_plane + ksf_plane + v_plane;
+
+  const size_t ring_page = static_cast<size_t>((pos / page_size) % ring_pages);
+  const size_t off = static_cast<size_t>(pos % page_size);
+  const size_t tok_head = off * static_cast<size_t>(num_kv_heads) + static_cast<size_t>(hkv);
+
+  uint8_t* page_base =
+      ring_cache_base + static_cast<size_t>(sr) * row_stride +
+      (static_cast<size_t>(layer) * static_cast<size_t>(ring_pages) + ring_page) * page_bytes;
+  uint8_t* kc_dst = page_base + tok_head * 64u;
+  uint8_t* ksf_dst = page_base + k_plane + tok_head * 8u;
+  auto* vc_dst = reinterpret_cast<__nv_fp8_e4m3*>(page_base + k_plane + ksf_plane) + tok_head * 128u;
+
+  const float k0 = __bfloat162float(__ldg(k_src + lane));
+  const float k1 = __bfloat162float(__ldg(k_src + lane + 32));
+  const float k2 = __bfloat162float(__ldg(k_src + lane + 64));
+  const float k3 = __bfloat162float(__ldg(k_src + lane + 96));
+
+  vc_dst[lane]      = __nv_fp8_e4m3(__bfloat162float(__ldg(v_src + lane)));
+  vc_dst[lane + 32] = __nv_fp8_e4m3(__bfloat162float(__ldg(v_src + lane + 32)));
+  vc_dst[lane + 64] = __nv_fp8_e4m3(__bfloat162float(__ldg(v_src + lane + 64)));
+  vc_dst[lane + 96] = __nv_fp8_e4m3(__bfloat162float(__ldg(v_src + lane + 96)));
+
+  float sq = warp_reduce_sum_f32(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+  const float rrms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+
+  const float n0 = k0 * rrms * __ldg(knw + lane);
+  const float n1 = k1 * rrms * __ldg(knw + lane + 32);
+  const float n2 = k2 * rrms * __ldg(knw + lane + 64);
+  const float n3 = k3 * rrms * __ldg(knw + lane + 96);
+
+  const float c0 = __ldg(cos_buf + static_cast<int64_t>(tok) * 64 + lane);
+  const float s0 = __ldg(sin_buf + static_cast<int64_t>(tok) * 64 + lane);
+  const float c1 = __ldg(cos_buf + static_cast<int64_t>(tok) * 64 + lane + 32);
+  const float s1 = __ldg(sin_buf + static_cast<int64_t>(tok) * 64 + lane + 32);
+
+  quantize_store_group16_warp<USE_E2M1>(n0 * c0 - n2 * s0, 0, kc_dst, ksf_dst);
+  quantize_store_group16_warp<USE_E2M1>(n1 * c1 - n3 * s1, 1, kc_dst, ksf_dst);
+  quantize_store_group16_warp<USE_E2M1>(n2 * c0 + n0 * s0, 2, kc_dst, ksf_dst);
+  quantize_store_group16_warp<USE_E2M1>(n3 * c1 + n1 * s1, 3, kc_dst, ksf_dst);
+}
+
+void fused_dflash_context_kv_write_ring_k4v8(
+    torch::Tensor kv_all, torch::Tensor k_norm_all, torch::Tensor cos_buf, torch::Tensor sin_buf,
+    torch::Tensor state_rows, torch::Tensor positions, torch::Tensor ring_cache_u8,
+    int64_t num_layers, int64_t ring_pages, int64_t num_kv_heads, int64_t page_size, double eps,
+    bool use_e2m1) {
+  TORCH_CHECK(ring_cache_u8.dtype() == torch::kUInt8, "ring_cache_u8 must be uint8");
+  const int T = static_cast<int>(kv_all.size(0));
+  const size_t row_stride = static_cast<size_t>(ring_cache_u8.stride(0));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  dim3 grid(static_cast<unsigned>(num_layers * num_kv_heads), static_cast<unsigned>(T));
+  if (use_e2m1) {
+    fused_dflash_context_kv_write_ring_k4v8_kernel<true><<<grid, 32, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(kv_all.data_ptr()), k_norm_all.data_ptr<float>(),
+        cos_buf.data_ptr<float>(), sin_buf.data_ptr<float>(), state_rows.data_ptr<int64_t>(),
+        positions.data_ptr<int64_t>(), ring_cache_u8.data_ptr<uint8_t>(), row_stride,
+        static_cast<int>(num_layers), static_cast<int>(ring_pages), static_cast<int>(num_kv_heads),
+        static_cast<int>(page_size), static_cast<float>(eps));
+  } else {
+    fused_dflash_context_kv_write_ring_k4v8_kernel<false><<<grid, 32, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(kv_all.data_ptr()), k_norm_all.data_ptr<float>(),
+        cos_buf.data_ptr<float>(), sin_buf.data_ptr<float>(), state_rows.data_ptr<int64_t>(),
+        positions.data_ptr<int64_t>(), ring_cache_u8.data_ptr<uint8_t>(), row_stride,
+        static_cast<int>(num_layers), static_cast<int>(ring_pages), static_cast<int>(num_kv_heads),
+        static_cast<int>(page_size), static_cast<float>(eps));
+  }
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -707,6 +858,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("paged_run", &fa2_sm87_paged_run, "Run SM87 FA2 paged attention (BF16/FP8/K4V8)");
   m.def("paged_run_packed", &fa2_sm87_paged_run_packed,
         "Run SM87 FA2 paged attention on packed uint8 KV pool (FP8/K4V8)");
+  m.def("paged_run_ring_packed", &fa2_sm87_paged_run_ring_packed,
+        "Run SM87 FA2 paged attention on per-state-row ring K4V8 buffer");
   m.def("ragged_bf16_run", &fa2_sm87_ragged_bf16_run,
         "Run SM87 FA2 ragged BF16 self-attention");
   m.def("quantize_k4_pack", &quantize_k4_pack, "Quantize BF16 rows to packed group-16 K4 + UE4M3 SF");
@@ -714,4 +867,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Fused QK-Norm + partial-RoPE + packed K4V8 KV-cache writer (head_dim=256)");
   m.def("fused_dflash_context_kv_write_packed_k4v8", &fused_dflash_context_kv_write_packed_k4v8,
         "Fused DFlash2 context K/V norm + YaRN RoPE + packed K4V8 writer (head_dim=128)");
+  m.def("fused_dflash_context_kv_write_ring_k4v8", &fused_dflash_context_kv_write_ring_k4v8,
+        "Fused DFlash2 context K/V norm + YaRN RoPE + per-state-row ring K4V8 writer (head_dim=128)");
 }

@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import importlib
+import os
 from pathlib import Path
+import platform
 import torch
 from torch.utils.cpp_extension import load as load_cpp_extension
 
@@ -18,11 +21,18 @@ from .vit_q2q4 import op_vit_bias_add_inplace_bf16
 
 @lru_cache(maxsize=1)
 def _pq2_q8_ext():
+    try:
+        return importlib.import_module("hyperflare_pq2_q8_cuda")
+    except ImportError:
+        pass
     src = Path(__file__).resolve().parents[1] / "csrc" / "pq2_q8_ops.cu"
+    extra_cuda_cflags = ["-O3", "--use_fast_math", "-std=c++20"]
+    if platform.machine().lower() in ("aarch64", "arm64") or "aarch64" in os.environ.get("CXX", "").lower():
+        extra_cuda_cflags.append("-Xcompiler=-mno-outline-atomics")
     return load_cpp_extension(
         name="hyperflare_pq2_q8_cuda",
         sources=[str(src)],
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
+        extra_cuda_cflags=extra_cuda_cflags,
         verbose=False,
     )
 
@@ -160,9 +170,32 @@ def op_quantize_q8_32_q4_bf16(x: torch.Tensor, out_q8: torch.Tensor) -> None:
     _pq2_q8_ext().quantize_q8_32_q4_bf16(x, out_q8)
 
 
+@torch.library.custom_op("bonsai9b::quantize_q8_32_q4_3x_bf16", mutates_args=("vy0", "vy1", "vy2"))
+def op_quantize_q8_32_q4_3x_bf16(
+    x0: torch.Tensor, x1: torch.Tensor, x2: torch.Tensor,
+    vy0: torch.Tensor, vy1: torch.Tensor, vy2: torch.Tensor,
+) -> None:
+    _pq2_q8_ext().quantize_q8_32_q4_3x_bf16(x0, x1, x2, vy0, vy1, vy2)
+
+
 @torch.library.custom_op("bonsai9b::q4_0_mmvq_bf16", mutates_args=("out",))
 def op_q4_0_mmvq_bf16(qs: torch.Tensor, scales: torch.Tensor, q8: torch.Tensor, out: torch.Tensor, K: int) -> None:
     _pq2_q8_ext().q4_0_mmvq_bf16(qs, scales, q8, out, K)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_mmvq_3out_bf16", mutates_args=("out_q", "out_k", "out_v"))
+def op_q4_0_mmvq_3out_bf16(
+    qs_q: torch.Tensor, sc_q: torch.Tensor, vy_q: torch.Tensor, out_q: torch.Tensor,
+    qs_k: torch.Tensor, sc_k: torch.Tensor, vy_k: torch.Tensor, out_k: torch.Tensor,
+    qs_v: torch.Tensor, sc_v: torch.Tensor, vy_v: torch.Tensor, out_v: torch.Tensor,
+    K: int,
+) -> None:
+    _pq2_q8_ext().q4_0_mmvq_3out_bf16(
+        qs_q, sc_q, vy_q, out_q,
+        qs_k, sc_k, vy_k, out_k,
+        qs_v, sc_v, vy_v, out_v,
+        K,
+    )
 
 
 @torch.library.custom_op("bonsai9b::q4_0_mmvq_softcap_fp32", mutates_args=("out_fp32",))
@@ -177,8 +210,28 @@ def op_q4_0_folded_head_add_softcap_fp32(
     qs: torch.Tensor, scales: torch.Tensor,
     latent: torch.Tensor, bias: torch.Tensor, base_logits: torch.Tensor,
     out_fp32: torch.Tensor, softcap: float,
+    d_keep: torch.Tensor | None = None,
 ) -> None:
-    _pq2_q8_ext().q4_0_folded_head_add_softcap_fp32(qs, scales, latent, bias, base_logits, out_fp32, softcap)
+    _pq2_q8_ext().q4_0_folded_head_add_softcap_fp32(qs, scales, latent, bias, base_logits, out_fp32, softcap, d_keep)
+
+
+@torch.library.custom_op(
+    "bonsai9b::q4_0_folded_head_top64_fp32",
+    mutates_args=("out_fp32", "scratch_i32", "cand_keys", "cand_vals", "out_scores", "out_ids"),
+)
+def op_q4_0_folded_head_top64_fp32(
+    qs: torch.Tensor, scales: torch.Tensor,
+    latent: torch.Tensor, bias: torch.Tensor, base_logits: torch.Tensor,
+    out_fp32: torch.Tensor, scratch_i32: torch.Tensor,
+    cand_keys: torch.Tensor, cand_vals: torch.Tensor,
+    out_scores: torch.Tensor, out_ids: torch.Tensor,
+    softcap: float,
+    d_keep: torch.Tensor | None = None,
+) -> None:
+    _pq2_q8_ext().q4_0_folded_head_top64_fp32(
+        qs, scales, latent, bias, base_logits,
+        out_fp32, scratch_i32, cand_keys, cand_vals, out_scores, out_ids, softcap, d_keep,
+    )
 
 
 @torch.library.custom_op("bonsai9b::q4_0_mmvq_swiglu_packed_bf16", mutates_args=("out",))
@@ -188,16 +241,213 @@ def op_q4_0_mmvq_swiglu_packed_bf16(
     _pq2_q8_ext().q4_0_mmvq_swiglu_packed_bf16(up_gate_qs, up_gate_scales, q8, out, K)
 
 
+@torch.library.custom_op("bonsai9b::q4_0_tc_gemm_bf16", mutates_args=("out",))
+def op_q4_0_tc_gemm_bf16(
+    qs: torch.Tensor,
+    scales: torch.Tensor,
+    q8: torch.Tensor,
+    out: torch.Tensor,
+    bias: torch.Tensor | None,
+    K: int,
+) -> None:
+    _pq2_q8_ext().q4_0_tc_gemm_bf16(qs, scales, q8, out, bias, K)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_hmma_bf16", mutates_args=("out",))
+def op_q4_0_hmma_bf16(
+    qs: torch.Tensor,
+    scales: torch.Tensor,
+    x: torch.Tensor,
+    out: torch.Tensor,
+    bias: torch.Tensor | None,
+    K: int,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _pq2_q8_ext().q4_0_hmma_bf16(qs, scales, x, out, bias, K, d_active_m)
+
+
 @torch.library.custom_op("bonsai9b::q4_0_dequant_bf16", mutates_args=("out",))
 def op_q4_0_dequant_bf16(qs: torch.Tensor, scales: torch.Tensor, out: torch.Tensor) -> None:
     _pq2_q8_ext().q4_0_dequant_bf16(qs, scales, out)
+
+
+def _cpu_embed_cache_set(tid: int, set_mask: int) -> int:
+    return ((((tid & 0xFFFFFFFF) * 2654435761) & 0xFFFFFFFF) >> 16) & set_mask
+
+
+def _cpu_unpack_q4_0_rows_bf16(qs_u8: torch.Tensor, scales_u8: torch.Tensor, hidden_size: int) -> torch.Tensor:
+    """Bit-exact CPU reference matching SM87 `unpack_q4_half16` (`__floats2bfloat162_rn`)."""
+    nb32 = hidden_size // 32
+    raw = qs_u8.contiguous().view(-1, nb32, 16)
+    lo = (raw & 0x0F).to(torch.float32) - 8.0
+    hi = ((raw >> 4) & 0x0F).to(torch.float32) - 8.0
+    nibbles = torch.cat((lo, hi), dim=-1)
+    d = scales_u8.contiguous().view(torch.float16).view(-1, nb32, 1).to(torch.float32)
+    return (nibbles * d).to(torch.bfloat16).reshape(-1, hidden_size)
 
 
 @torch.library.custom_op("bonsai9b::q4_0_embedding_bf16", mutates_args=("out",))
 def op_q4_0_embedding_bf16(
     qs: torch.Tensor, scales: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, vocab_size: int,
 ) -> None:
+    if ids.device.type == "cpu":
+        k = int(out.size(-1))
+        if k <= 0 or k % 32 != 0:
+            raise RuntimeError(f"Q4_0 hidden_size must be a positive multiple of 32, got {k}")
+        flat_ids = ids.reshape(-1).to(torch.int64)
+        n = int(flat_ids.numel())
+        out_2d = out.view(n, k)
+        if n == 0:
+            return
+        qs_rows = qs.contiguous().view(torch.uint8).view(-1, k // 2)
+        sc_rows = scales.contiguous().view(torch.uint8).view(-1, k // 16)
+        valid = (flat_ids >= 0) & (flat_ids < int(vocab_size))
+        clamped = torch.where(valid, flat_ids, 0)
+        unpacked = _cpu_unpack_q4_0_rows_bf16(qs_rows[clamped], sc_rows[clamped], k)
+        out_2d.copy_(torch.where(valid[:, None], unpacked, torch.zeros_like(unpacked)))
+        return
     _pq2_q8_ext().q4_0_embedding_bf16(qs, scales, ids, out, vocab_size)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_gpu_cache_lookup", mutates_args=("cold_ids", "hit_slots"))
+def op_q4_0_gpu_cache_lookup(
+    ids: torch.Tensor,
+    cache_tags: torch.Tensor,
+    cold_ids: torch.Tensor,
+    hit_slots: torch.Tensor,
+    vocab_size: int,
+    num_sets: int,
+) -> None:
+    if ids.device.type == "cpu":
+        if num_sets <= 0 or (num_sets & (num_sets - 1)) != 0:
+            raise RuntimeError("num_sets must be power of 2")
+        n = int(ids.numel())
+        total_rows = int(cold_ids.numel())
+        if int(hit_slots.numel()) < n or total_rows < n:
+            raise RuntimeError("hit_slots/cold_ids smaller than ids")
+        set_mask = int(num_sets - 1)
+        tags_2d = cache_tags.view(num_sets, 4)
+        flat_ids = ids.reshape(-1).tolist()
+        cold_out = [-1] * total_rows
+        hits_out = [-1] * n
+        for i in range(n):
+            tid = int(flat_ids[i])
+            if tid < 0 or tid >= int(vocab_size):
+                cold_out[i] = -1
+                hits_out[i] = -1
+                continue
+            s = _cpu_embed_cache_set(tid, set_mask)
+            key = tid + 1
+            t0, t1, t2, t3 = (int(v) for v in tags_2d[s].tolist())
+            slot = -1
+            if t0 == key:
+                slot = s * 4 + 0
+            elif t1 == key:
+                slot = s * 4 + 1
+            elif t2 == key:
+                slot = s * 4 + 2
+            elif t3 == key:
+                slot = s * 4 + 3
+            if slot >= 0:
+                hits_out[i] = slot
+                cold_out[i] = -1
+            else:
+                hits_out[i] = -1
+                cold_out[i] = tid
+        cold_ids.copy_(torch.tensor(cold_out, dtype=torch.int64))
+        if n > 0:
+            hit_slots[:n].copy_(torch.tensor(hits_out, dtype=torch.int32))
+        return
+    _pq2_q8_ext().q4_0_gpu_cache_lookup(ids, cache_tags, cold_ids, hit_slots, vocab_size, num_sets)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_hybrid_embed_dequant_bf16", mutates_args=("out",))
+def op_q4_0_hybrid_embed_dequant_bf16(
+    cache_qs: torch.Tensor,
+    cache_scales: torch.Tensor,
+    staged_qs: torch.Tensor,
+    staged_scales: torch.Tensor,
+    hit_slots: torch.Tensor,
+    cold_ids: torch.Tensor,
+    out: torch.Tensor,
+    cache_slots: int,
+) -> None:
+    if out.device.type == "cpu":
+        n = int(hit_slots.numel())
+        k = int(out.size(-1))
+        if k <= 0 or k % 32 != 0:
+            raise RuntimeError(f"Q4_0 hidden_size must be a positive multiple of 32, got {k}")
+        if n == 0:
+            return
+        out_2d = out.view(n, k)
+        c_qs = cache_qs.contiguous().view(torch.uint8).view(cache_slots, k // 2)
+        c_sc = cache_scales.contiguous().view(torch.uint8).view(cache_slots, k // 16)
+        s_qs = staged_qs.contiguous().view(torch.uint8).view(-1, k // 2)
+        s_sc = staged_scales.contiguous().view(torch.uint8).view(-1, k // 16)
+        hs_list = hit_slots.reshape(-1).tolist()
+        cid_list = cold_ids.reshape(-1).tolist()
+        for tok in range(n):
+            slot = int(hs_list[tok])
+            cid = int(cid_list[tok])
+            if 0 <= slot < int(cache_slots):
+                out_2d[tok].copy_(_cpu_unpack_q4_0_rows_bf16(c_qs[slot : slot + 1], c_sc[slot : slot + 1], k)[0])
+            elif cid >= 0:
+                out_2d[tok].copy_(_cpu_unpack_q4_0_rows_bf16(s_qs[tok : tok + 1], s_sc[tok : tok + 1], k)[0])
+            else:
+                out_2d[tok].zero_()
+        return
+    _pq2_q8_ext().q4_0_hybrid_embed_dequant_bf16(
+        cache_qs, cache_scales, staged_qs, staged_scales, hit_slots, cold_ids, out, cache_slots,
+    )
+
+
+@torch.library.custom_op(
+    "bonsai9b::q4_0_gpu_cache_insert",
+    mutates_args=("cache_qs", "cache_scales", "cache_tags", "cache_rr"),
+)
+def op_q4_0_gpu_cache_insert(
+    cold_ids: torch.Tensor,
+    staged_qs: torch.Tensor,
+    staged_scales: torch.Tensor,
+    cache_qs: torch.Tensor,
+    cache_scales: torch.Tensor,
+    cache_tags: torch.Tensor,
+    cache_rr: torch.Tensor,
+    n: int,
+    hidden_size: int,
+    num_sets: int,
+) -> None:
+    if cold_ids.device.type == "cpu":
+        if hidden_size <= 0 or hidden_size % 32 != 0:
+            raise RuntimeError("hidden_size must be a positive multiple of 32")
+        if num_sets <= 0 or (num_sets & (num_sets - 1)) != 0:
+            raise RuntimeError("num_sets must be power of 2")
+        if n <= 0:
+            return
+        set_mask = int(num_sets - 1)
+        cids = [int(v) for v in cold_ids[:n].reshape(-1).tolist()]
+        tags_flat = cache_tags.view(-1)
+        c_qs = cache_qs.view(-1, hidden_size // 2)
+        c_sc = cache_scales.view(-1, hidden_size // 16)
+        s_qs = staged_qs.view(-1, hidden_size // 2)
+        s_sc = staged_scales.view(-1, hidden_size // 16)
+        # Collect unique last-writer index per set (matching CUDA parallel __syncthreads_or semantics).
+        last_tok_for_set: dict[int, tuple[int, int]] = {}
+        for tok, tid in enumerate(cids):
+            if tid >= 0:
+                last_tok_for_set[_cpu_embed_cache_set(tid, set_mask)] = (tok, tid)
+        for my_set, (tok, tid) in last_tok_for_set.items():
+            w = int(cache_rr[my_set].item()) & 3
+            cache_rr[my_set] = (w + 1) & 3
+            slot = my_set * 4 + w
+            tags_flat[slot] = tid + 1
+            c_qs[slot].copy_(s_qs[tok])
+            c_sc[slot].copy_(s_sc[tok])
+        return
+    _pq2_q8_ext().q4_0_gpu_cache_insert(
+        cold_ids, staged_qs, staged_scales, cache_qs, cache_scales, cache_tags, cache_rr,
+        n, hidden_size, num_sets,
+    )
 
 
 @torch.library.custom_op("bonsai9b::fused_dflash_block_attn_merge_bf16", mutates_args=("out",))
@@ -569,7 +819,7 @@ class Q8SwiGLU:
 
 
 class Q4Linear:
-    """Aligned Q4_0 linear: MMVQ/INT8-TC for M<=16, chunked dequant+cuBLAS for M>16."""
+    """Aligned Q4_0 linear: MMVQ/INT8-TC for M<=16, chunked dequant+cuBLAS (or opt-in HMMA/TC) for M>16."""
 
     def __init__(
         self,
@@ -580,6 +830,7 @@ class Q4Linear:
         *,
         workspace: PTQ1Workspace,
         bias: torch.Tensor | None = None,
+        use_hmma_prefill: bool = False,
     ):
         self.qs = qs
         self.scales = scales
@@ -587,33 +838,68 @@ class Q4Linear:
         self.in_features = in_features
         self.workspace = workspace
         self.bias = bias
+        self.use_hmma_prefill = bool(use_hmma_prefill)
 
-    def __call__(self, x: torch.Tensor, *, pre_q8: torch.Tensor | None = None) -> torch.Tensor:
-        M = x.shape[0]
+    def __call__(
+        self,
+        x: torch.Tensor | None,
+        *,
+        pre_q8: torch.Tensor | None = None,
+        pre_q8_tc: torch.Tensor | None = None,
+        num_rows: int | None = None,
+        d_active_m: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q8 = pre_q8 if pre_q8 is not None else pre_q8_tc
+        if x is None:
+            assert q8 is not None and num_rows is not None, "num_rows and pre_q8/pre_q8_tc are required when x is None"
+        M = int(num_rows) if num_rows is not None else int(x.shape[0])
+        device = q8.device if q8 is not None else x.device
         K = self.in_features
         N = self.out_features
-        if M <= 16:
-            out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-            q8 = pre_q8
+        if self.use_hmma_prefill:
+            # v7/v11 Zero-Waste: 128x128 1x8w st2 mb2 GROUP_M=2 hits 8.6-8.95 TF across all M>=128 shapes,
+            # beating q8_32+TC by 11.6ms at M=128 and dequant+cuBLAS by 30-40ms at M=768 with d_active_m early-exit!
+            if q8 is None and M >= 128 and K <= 3072:
+                assert x is not None
+                out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+                op_q4_0_hmma_bf16(self.qs, self.scales, x.contiguous(), out, self.bias, K, d_active_m)
+                return out
             if q8 is None:
-                q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=x.device)
+                assert x is not None
+                q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=device)
                 op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
+            out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+            if M <= 16:
+                op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)
+                if self.bias is not None:
+                    out = out + self.bias
+                return out
+            op_q4_0_tc_gemm_bf16(self.qs, self.scales, q8, out, self.bias, K)
+            return out
+
+        if M <= 16:
+            if q8 is None:
+                assert x is not None
+                q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=device)
+                op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
+            out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
             op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)
             if self.bias is not None:
                 out = out + self.bias
             return out
 
+        assert x is not None
         max_elems = self.workspace.max_dequant_elems
         chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
-            w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
+            w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=device)
             op_q4_0_dequant_bf16(self.qs, self.scales, w_bf16)
             out = torch.mm(x, w_bf16.t())
             if self.bias is not None:
                 op_vit_bias_add_inplace_bf16(out, self.bias)
             return out
         nb32 = K // 32
-        w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
+        w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=device)
         chunks = []
         for start in range(0, N, chunk_rows):
             end = min(start + chunk_rows, N)
@@ -625,6 +911,7 @@ class Q4Linear:
         if self.bias is not None:
             out.add_(self.bias)
         return out
+
 
 
 class Q4SwiGLU:
