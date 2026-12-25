@@ -78,7 +78,35 @@ static inline void ensure_dyn_smem_v35(KernelT kern, int smem_bytes) {
 // ===========================================================================
 // 2. v11 Multi-Warp Tensor Core Verify K4V8 Flash-Attention (2 CTAs/SM, 2-stage K+V cp.async, warp_active skip, 0-Spill)
 // ===========================================================================
-template <int G, int BQ, int QWARPS, int KWARPS, bool ASYNC2 = true, bool TWO_PASS_MERGE = false>
+template <int BK>
+struct VerifyPackedQ4 {
+    uint4 k[BK][4];
+    uint2 ksf[BK];
+};
+
+template <int KWARPS, int BK, int RPB_SMEM_ROWS, int V_STAGES, bool V_IS_INT4>
+struct VerifyLoopSmem {
+    using PackedK = VerifyPackedQ4<BK>;
+    // Two packed K tiles fit in the space of one expanded FP16 tile.
+    union {
+        uint4 kv[KWARPS][BK][16];
+        PackedK staged_k[2][KWARPS];
+    };
+    uint4 rpb[KWARPS][RPB_SMEM_ROWS][2];
+    PackedK raw_k[KWARPS];
+    uint4 raw_v[V_STAGES][KWARPS][BK][8];
+};
+
+template <int KWARPS, int BK, int RPB_SMEM_ROWS, int V_STAGES>
+struct VerifyLoopSmem<KWARPS, BK, RPB_SMEM_ROWS, V_STAGES, true> {
+    using PackedK = VerifyPackedQ4<BK>;
+    uint4 kv[KWARPS][BK][16];
+    uint4 rpb[KWARPS][RPB_SMEM_ROWS][2];
+    PackedK raw_k[KWARPS];
+    PackedK raw_v[V_STAGES][KWARPS];
+};
+
+template <int G, int BQ, int QWARPS, int KWARPS, bool ASYNC2 = true, bool TWO_PASS_MERGE = false, bool V_IS_INT4 = false>
 struct VerifyV35SmemLayout {
     static constexpr int BK = 16;
     static constexpr int MAX_R = BQ * G;
@@ -88,23 +116,11 @@ struct VerifyV35SmemLayout {
     static constexpr int V_STAGES = ASYNC2 ? 2 : 1;
     static constexpr int MERGE_COLS = TWO_PASS_MERGE ? 64 : 128;
 
-    struct PackedK {
-        uint4 k[BK][4];
-        uint2 ksf[BK];
-    };
+    using PackedK = VerifyPackedQ4<BK>;
     uint4 sm_q[Q_SMEM_ROWS][16];
     uint4 sm_rel[MAX_R][2];
     union {
-        struct {
-            // Two packed K tiles fit in the space of one expanded FP16 tile.
-            union {
-                uint4 kv[KWARPS][BK][16];
-                PackedK staged_k[2][KWARPS];
-            };
-            uint4 rpb[KWARPS][RPB_SMEM_ROWS][2];
-            PackedK raw_k[KWARPS];
-            uint4 raw_v[V_STAGES][KWARPS][BK][8];
-        } loop;
+        VerifyLoopSmem<KWARPS, BK, RPB_SMEM_ROWS, V_STAGES, V_IS_INT4> loop;
         struct {
             float  o[KWARPS][MAX_R][MERGE_COLS];
             float2 ml[KWARPS][MAX_R];
@@ -115,7 +131,7 @@ struct VerifyV35SmemLayout {
 enum class AttentionKV { Generic, Paged, Ring };
 
 template <int G, int BQ, int QWARPS, int KWARPS, int MIN_BLOCKS, bool ASYNC2 = true,
-          bool TWO_PASS_MERGE = false, AttentionKV Layout = AttentionKV::Generic>
+          bool TWO_PASS_MERGE = false, AttentionKV Layout = AttentionKV::Generic, bool V_IS_INT4 = false>
 __launch_bounds__(QWARPS * KWARPS * 32, MIN_BLOCKS)
 __global__ void inkling2_attn_verify_k4v8_v35_kernel(
     const __nv_bfloat16 * __restrict__ q_in,      // [T, H_q, 128]
@@ -145,10 +161,12 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
     const int num_splits,
     const int local_splits_ovr,
     const int global_splits_ovr,
-    const float qk_scale
+    const float qk_scale,
+    const uint8_t * __restrict__ vsf_cache = nullptr,
+    const int64_t vsf_row_stride = 0
 ) {
     static_assert(KWARPS > 1, "VERIFY_MODE=7 requires KWARPS > 1");
-    using SmemT = VerifyV35SmemLayout<G, BQ, QWARPS, KWARPS, ASYNC2, TWO_PASS_MERGE>;
+    using SmemT = VerifyV35SmemLayout<G, BQ, QWARPS, KWARPS, ASYNC2, TWO_PASS_MERGE, V_IS_INT4>;
     constexpr int BK = SmemT::BK;
     constexpr int NT = BK / 8;
     constexpr int MAX_R = BQ * G;
@@ -293,10 +311,11 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
 
     constexpr int PAIR_THR = QWARPS * 32;
     constexpr int TOK_PER_QW = BK / QWARPS;
+    constexpr int V_RAW_U4 = V_IS_INT4 ? 4 : 8;
     constexpr int k_copies = generic ? 1 : BK * 4 / PAIR_THR;
-    constexpr int v_copies = generic ? 1 : BK * 8 / PAIR_THR;
+    constexpr int v_copies = generic ? 1 : BK * V_RAW_U4 / PAIR_THR;
     constexpr int dequant_steps = generic ? 1 : TOK_PER_QW / 2;
-    constexpr bool direct = !generic && QWARPS == 1 && ASYNC2 && !TWO_PASS_MERGE;
+    constexpr bool direct = !V_IS_INT4 && !generic && QWARPS == 1 && ASYNC2 && !TWO_PASS_MERGE;
     auto key_tile = [&](int stage) -> typename SmemT::PackedK & {
         if constexpr (direct) return s.sm.loop.staged_k[stage][kw];
         else return s.sm.loop.raw_k[kw];
@@ -342,24 +361,61 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
                 gptr = ksf_cache + outer_idx * ksf_row_stride + ((int64_t)ip * H_kv + kh) * 8;
             }
             cp_async_ca_8(&key_tile(v_st).ksf[ki], gptr, valid);
-        }
-#pragma unroll v_copies
-        for (int idx = pair_tid; idx < BK * 8; idx += PAIR_THR) {
-            const int ki = idx >> 3;
-            const int c8 = idx & 7;
-            const int p = kb_t + ki;
-            const bool valid = (p < s_end);
-            const uint8_t * gptr = v_cache;
-            if (valid) {
-                int64_t outer_idx = uni_outer;
-                int ip;
-                if (ring) { ip = inner_t + ki; if (ip >= ring_len) ip -= ring_len; }
-                else if (same_page) { ip = pg_inner0 + ki; }
-                else { outer_idx = (int64_t)__ldg(pt + (p >> 7)); ip = p & (PAGE_TOKENS - 1); }
-                gptr = v_cache + outer_idx * v_row_stride + ((int64_t)ip * H_kv + kh) * 128 + c8 * 16;
+        } else if constexpr (V_IS_INT4) {
+            static_assert(PAIR_THR >= 2 * BK, "V_IS_INT4 async scale load requires PAIR_THR >= 2 * BK");
+            if (pair_tid < 2 * BK) {
+                const int ki = pair_tid - BK;
+                const int p = kb_t + ki;
+                const bool valid = (p < s_end);
+                const uint8_t * gptr = vsf_cache;
+                if (valid) {
+                    int64_t outer_idx = uni_outer;
+                    int ip;
+                    if (ring) { ip = inner_t + ki; if (ip >= ring_len) ip -= ring_len; }
+                    else if (same_page) { ip = pg_inner0 + ki; }
+                    else { outer_idx = (int64_t)__ldg(pt + (p >> 7)); ip = p & (PAGE_TOKENS - 1); }
+                    gptr = vsf_cache + outer_idx * vsf_row_stride + ((int64_t)ip * H_kv + kh) * 8;
+                }
+                cp_async_ca_8(&s.sm.loop.raw_v[v_st][kw].ksf[ki], gptr, valid);
             }
-            const int col = direct ? c8 ^ (ki & 7) : c8;
-            cp_async_cg_16(&s.sm.loop.raw_v[v_st][kw][ki][col], gptr, valid);
+        }
+        if constexpr (V_IS_INT4) {
+#pragma unroll v_copies
+            for (int idx = pair_tid; idx < BK * 4; idx += PAIR_THR) {
+                const int ki = idx >> 2;
+                const int c4 = idx & 3;
+                const int p = kb_t + ki;
+                const bool valid = (p < s_end);
+                const uint8_t * gptr = v_cache;
+                if (valid) {
+                    int64_t outer_idx = uni_outer;
+                    int ip;
+                    if (ring) { ip = inner_t + ki; if (ip >= ring_len) ip -= ring_len; }
+                    else if (same_page) { ip = pg_inner0 + ki; }
+                    else { outer_idx = (int64_t)__ldg(pt + (p >> 7)); ip = p & (PAGE_TOKENS - 1); }
+                    gptr = v_cache + outer_idx * v_row_stride + ((int64_t)ip * H_kv + kh) * 64 + c4 * 16;
+                }
+                cp_async_cg_16(&s.sm.loop.raw_v[v_st][kw].k[ki][c4], gptr, valid);
+            }
+        } else {
+#pragma unroll v_copies
+            for (int idx = pair_tid; idx < BK * 8; idx += PAIR_THR) {
+                const int ki = idx >> 3;
+                const int c8 = idx & 7;
+                const int p = kb_t + ki;
+                const bool valid = (p < s_end);
+                const uint8_t * gptr = v_cache;
+                if (valid) {
+                    int64_t outer_idx = uni_outer;
+                    int ip;
+                    if (ring) { ip = inner_t + ki; if (ip >= ring_len) ip -= ring_len; }
+                    else if (same_page) { ip = pg_inner0 + ki; }
+                    else { outer_idx = (int64_t)__ldg(pt + (p >> 7)); ip = p & (PAGE_TOKENS - 1); }
+                    gptr = v_cache + outer_idx * v_row_stride + ((int64_t)ip * H_kv + kh) * 128 + c8 * 16;
+                }
+                const int col = direct ? c8 ^ (ki & 7) : c8;
+                cp_async_cg_16(&s.sm.loop.raw_v[v_st][kw][ki][col], gptr, valid);
+            }
         }
         cp_async_commit();
     };
@@ -661,8 +717,16 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
 #pragma unroll dequant_steps
             for (int dt = 0; dt < TOK_PER_QW; dt += 2) {
                 const int ki = qw * TOK_PER_QW + dt + ld_sub;
-                const uint2 v_packed = reinterpret_cast<const uint2 *>(&s.sm.loop.raw_v[v_stage][kw][ki][0])[ld_w];
-                s.sm.loop.kv[kw][ki][ld_w ^ (ki & 7)] = e4m3x8_to_f16x8(v_packed);
+                if constexpr (V_IS_INT4) {
+                    const uint32_t v_packed = reinterpret_cast<const uint32_t *>(&s.sm.loop.raw_v[v_stage][kw].k[ki][0])[ld_w];
+                    const uint2 vsf2 = s.sm.loop.raw_v[v_stage][kw].ksf[ki];
+                    const uint32_t vsf_u32 = (ld_w < 8) ? vsf2.x : vsf2.y;
+                    const uint8_t vsf_byte = static_cast<uint8_t>((vsf_u32 >> ld_sf_shift) & 0xFFu);
+                    s.sm.loop.kv[kw][ki][ld_w ^ (ki & 7)] = k4x8_scaled_to_f16x8(v_packed, e4m3_sf_to_half2(vsf_byte));
+                } else {
+                    const uint2 v_packed = reinterpret_cast<const uint2 *>(&s.sm.loop.raw_v[v_stage][kw][ki][0])[ld_w];
+                    s.sm.loop.kv[kw][ki][ld_w ^ (ki & 7)] = e4m3x8_to_f16x8(v_packed);
+                }
             }
             sync_kw();
         }
@@ -849,7 +913,22 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
 // ===========================================================================
 // 3. v3.5 Prefill K4V8 Tensor Core Flash-Attention (PREFILL_MODE=1: WARPS=8, BK=32, 2-stage cp.async, splits=1)
 // ===========================================================================
-template <int G, int WARPS, int BK>
+template <int BK, bool V_IS_INT4>
+struct PrefillRawStage2S {
+    uint4 k[BK][4];
+    uint4 v[BK][8];
+    uint2 ksf[BK];
+};
+
+template <int BK>
+struct PrefillRawStage2S<BK, true> {
+    uint4 k[BK][4];
+    uint4 v[BK][4];
+    uint2 ksf[BK];
+    uint2 vsf[BK];
+};
+
+template <int G, int WARPS, int BK, bool V_IS_INT4 = false>
 struct PrefillV35SmemLayout {
     static constexpr int Q_ROWS = WARPS * 16;
     static constexpr int RPB_ROWS = (WARPS == 8) ? (BK + 52) : ((WARPS == 6) ? (BK + 40) : (BK + 32));
@@ -860,14 +939,10 @@ struct PrefillV35SmemLayout {
     uint4 sm_k[BK][16];
     uint4 sm_v[BK][16];
 
-    struct RawStage2S {
-        uint4 k[BK][4];
-        uint4 v[BK][8];
-        uint2 ksf[BK];
-    } raw[2];
+    PrefillRawStage2S<BK, V_IS_INT4> raw[2];
 };
 
-template <int G, int WARPS, int BK, int MIN_BLOCKS, AttentionKV Layout = AttentionKV::Generic>
+template <int G, int WARPS, int BK, int MIN_BLOCKS, AttentionKV Layout = AttentionKV::Generic, bool V_IS_INT4 = false>
 __launch_bounds__(WARPS * 32, MIN_BLOCKS)
 __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     const __nv_bfloat16 * __restrict__ q_in,      // [T, H_q, 128]
@@ -894,11 +969,13 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     const int window_size,
     const int rel_extent,
     const float qk_scale,
-    const __nv_bfloat16 * __restrict__ qg_gate = nullptr // optional [T, 2*H_q*128] for fused sigmoid head-gate epilogue
+    const __nv_bfloat16 * __restrict__ qg_gate = nullptr, // optional [T, 2*H_q*128] for fused sigmoid head-gate epilogue
+    const uint8_t * __restrict__ vsf_cache = nullptr,
+    const int64_t vsf_row_stride = 0
 ) {
     static_assert(BK == 32 || BK == 64, "PREFILL_MODE=1 uses BK=32 or BK=64");
     static_assert(WARPS == 4 || WARPS == 6 || WARPS == 8, "WARPS must be 4, 6, or 8");
-    using SmemT = PrefillV35SmemLayout<G, WARPS, BK>;
+    using SmemT = PrefillV35SmemLayout<G, WARPS, BK, V_IS_INT4>;
     constexpr int Q_ROWS = WARPS * 16;
     constexpr int NT = BK / 8;
     constexpr int K16 = BK / 16;
@@ -1037,17 +1114,42 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             }
             cp_async_cg_16(&rs.k[ki][c4], gptr, valid);
         }
+        if constexpr (V_IS_INT4) {
 #pragma unroll 1
-        for (int idx = threadIdx.x; idx < BK * 8; idx += CTA_THR) {
-            const int ki = idx >> 3, c8 = idx & 7;
-            const bool valid = (kb_t + ki < k_end);
-            const uint8_t * gptr = v_cache;
-            if (valid) {
-                int ip; int64_t outer_idx;
-                slot_offset(ki, ip, outer_idx);
-                gptr = v_cache + outer_idx * v_row_stride + ((int64_t)ip * H_kv + kh) * 128 + c8 * 16;
+            for (int idx = threadIdx.x; idx < BK * 4; idx += CTA_THR) {
+                const int ki = idx >> 2, c4 = idx & 3;
+                const bool valid = (kb_t + ki < k_end);
+                const uint8_t * gptr = v_cache;
+                if (valid) {
+                    int ip; int64_t outer_idx;
+                    slot_offset(ki, ip, outer_idx);
+                    gptr = v_cache + outer_idx * v_row_stride + ((int64_t)ip * H_kv + kh) * 64 + c4 * 16;
+                }
+                cp_async_cg_16(&rs.v[ki][c4], gptr, valid);
             }
-            cp_async_cg_16(&rs.v[ki][c8], gptr, valid);
+            for (int ki = threadIdx.x; ki < BK; ki += CTA_THR) {
+                const bool valid = (kb_t + ki < k_end);
+                const uint8_t * gptr = vsf_cache;
+                if (valid) {
+                    int ip; int64_t outer_idx;
+                    slot_offset(ki, ip, outer_idx);
+                    gptr = vsf_cache + outer_idx * vsf_row_stride + ((int64_t)ip * H_kv + kh) * 8;
+                }
+                cp_async_ca_8(&rs.vsf[ki], gptr, valid);
+            }
+        } else {
+#pragma unroll 1
+            for (int idx = threadIdx.x; idx < BK * 8; idx += CTA_THR) {
+                const int ki = idx >> 3, c8 = idx & 7;
+                const bool valid = (kb_t + ki < k_end);
+                const uint8_t * gptr = v_cache;
+                if (valid) {
+                    int ip; int64_t outer_idx;
+                    slot_offset(ki, ip, outer_idx);
+                    gptr = v_cache + outer_idx * v_row_stride + ((int64_t)ip * H_kv + kh) * 128 + c8 * 16;
+                }
+                cp_async_cg_16(&rs.v[ki][c8], gptr, valid);
+            }
         }
         for (int ki = threadIdx.x; ki < BK; ki += CTA_THR) {
             const bool valid = (kb_t + ki < k_end);
@@ -1081,10 +1183,18 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             const uint2 ksf2 = rs.ksf[ki];
             const uint32_t sf_u32 = (ld_w < 8) ? ksf2.x : ksf2.y;
             const uint8_t  sf_byte = static_cast<uint8_t>((sf_u32 >> ld_sf_shift) & 0xFFu);
-            const uint2 v_packed = reinterpret_cast<const uint2 *>(&rs.v[ki][0])[ld_w];
             const int swz = ld_w ^ (ki & 7);
             sm.sm_k[ki][swz] = k4x8_scaled_to_f16x8(k_packed, e4m3_sf_to_half2(sf_byte));
-            sm.sm_v[ki][swz] = e4m3x8_to_f16x8(v_packed);
+            if constexpr (V_IS_INT4) {
+                const uint32_t v_packed = reinterpret_cast<const uint32_t *>(&rs.v[ki][0])[ld_w];
+                const uint2 vsf2 = rs.vsf[ki];
+                const uint32_t vsf_u32 = (ld_w < 8) ? vsf2.x : vsf2.y;
+                const uint8_t  vsf_byte = static_cast<uint8_t>((vsf_u32 >> ld_sf_shift) & 0xFFu);
+                sm.sm_v[ki][swz] = k4x8_scaled_to_f16x8(v_packed, e4m3_sf_to_half2(vsf_byte));
+            } else {
+                const uint2 v_packed = reinterpret_cast<const uint2 *>(&rs.v[ki][0])[ld_w];
+                sm.sm_v[ki][swz] = e4m3x8_to_f16x8(v_packed);
+            }
         }
 
         const int pos_q_min_cur = pos_q_max_cta - static_cast<int>((sr_packed >> 18) & 0x3Fu);

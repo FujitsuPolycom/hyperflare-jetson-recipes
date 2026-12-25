@@ -336,6 +336,62 @@ def op_attn_verify_k4v8(
     )
 
 
+@torch.library.custom_op(
+    "inkling2::qkv_prep_write_k4v4_fused",
+    mutates_args=("q_out", "rel_out", "k_cache", "ksf_cache", "v_cache", "vsf_cache"),
+)
+def op_qkv_prep_write_k4v4_fused(
+    qg_in: torch.Tensor, q_scale: torch.Tensor,
+    rel_in: torch.Tensor, rel_scale: torch.Tensor,
+    k_in: torch.Tensor, v_in: torch.Tensor,
+    q_out: torch.Tensor, rel_out: torch.Tensor,
+    k_cache: torch.Tensor, ksf_cache: torch.Tensor, v_cache: torch.Tensor, vsf_cache: torch.Tensor,
+    positions: torch.Tensor, req_of_tok: torch.Tensor,
+    state_rows: torch.Tensor, page_table: torch.Tensor,
+    ring_len: int,
+    qk_threshold: float, rel_threshold: float,
+    use_log_scale: bool, log_floor: float, log_alpha: float, eps: float,
+) -> None:
+    _inkling2_ext().inkling2_qkv_prep_write_k4v4_fused(
+        qg_in, q_scale, rel_in, rel_scale, k_in, v_in, q_out, rel_out,
+        k_cache, ksf_cache, v_cache, vsf_cache, positions, req_of_tok, state_rows, page_table,
+        ring_len, qk_threshold, rel_threshold, use_log_scale, log_floor, log_alpha, eps,
+    )
+
+
+@torch.library.custom_op("inkling2::attn_prefill_k4v4", mutates_args=("out",))
+def op_attn_prefill_k4v4(
+    q: torch.Tensor, rel: torch.Tensor, rpb_rows: torch.Tensor, sinks: torch.Tensor,
+    k_cache: torch.Tensor, ksf_cache: torch.Tensor, v_cache: torch.Tensor, vsf_cache: torch.Tensor,
+    state_rows: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor,
+    cu_seqlens_q: torch.Tensor, page_table: torch.Tensor,
+    out: torch.Tensor, ring_len: int, window_size: int, max_q_len: int, qk_scale: float,
+    qg_gate: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_attn_prefill_k4v4(
+        q, rel, rpb_rows, sinks, k_cache, ksf_cache, v_cache, vsf_cache,
+        state_rows, starts, lengths, cu_seqlens_q, page_table, out,
+        ring_len, window_size, max_q_len, qk_scale, qg_gate,
+    )
+
+
+@torch.library.custom_op("inkling2::attn_verify_k4v4", mutates_args=("partial_o", "partial_ml", "out"))
+def op_attn_verify_k4v4(
+    q: torch.Tensor, rel: torch.Tensor, rpb_rows: torch.Tensor, sinks: torch.Tensor,
+    k_cache: torch.Tensor, ksf_cache: torch.Tensor, v_cache: torch.Tensor, vsf_cache: torch.Tensor,
+    state_rows: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor,
+    cu_seqlens_q: torch.Tensor, page_table: torch.Tensor,
+    partial_o: torch.Tensor, partial_ml: torch.Tensor, out: torch.Tensor,
+    ring_len: int, window_size: int, max_q_len: int, num_splits: int, qk_scale: float,
+) -> None:
+    _inkling2_ext().inkling2_attn_verify_k4v4(
+        q, rel, rpb_rows, sinks, k_cache, ksf_cache, v_cache, vsf_cache,
+        state_rows, starts, lengths, cu_seqlens_q, page_table,
+        partial_o, partial_ml, out,
+        ring_len, window_size, max_q_len, num_splits, qk_scale,
+    )
+
+
 @torch.library.custom_op("inkling2::topk8_router", mutates_args=("topk_ids", "topk_weights"))
 def op_topk8_router(
     logits: torch.Tensor, bias: torch.Tensor,

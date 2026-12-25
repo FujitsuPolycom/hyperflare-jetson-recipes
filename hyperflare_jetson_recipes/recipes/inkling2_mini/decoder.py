@@ -16,7 +16,9 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import (
     bf16_linear_2x,
     bf16_linear_3x,
     bf16_router_topk8,
+    op_attn_prefill_k4v4,
     op_attn_prefill_k4v8,
+    op_attn_verify_k4v4,
     op_attn_verify_k4v8,
     op_cross_pass_prepare,
     op_cross_pass_probs,
@@ -28,6 +30,7 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import (
     op_gate_mix_rmsnorm_3x,
     op_norm_cat_cross_pass,
     op_norm_cat_cross_pass_3x,
+    op_qkv_prep_write_k4v4_fused,
     op_qkv_prep_write_k4v8_fused,
     op_sconv_commit_batched,
     op_sconv_dynamic,
@@ -79,6 +82,7 @@ def _gate_slices(tokens, lengths, local_slices):
 
 def _sliced_local_attention(
     cfg, lw, slices, qg, rel, sinks, k, v, cache, positions, requests, state_rows, page_table, qk_scale,
+    *, vsf_cache=None,
 ):
     # Each write can replace old positions only after the preceding attention has read them.
     # The remaining projections and the MoE still see the whole prefill batch.
@@ -91,16 +95,30 @@ def _sliced_local_attention(
     k = k.view(tokens, cfg.num_kv_heads, d)
     v = v.view(tokens, cfg.num_kv_heads, d)
     for span, start, live, cu_q in slices:
-        op_qkv_prep_write_k4v8_fused(
-            qg[span], lw.q_l2_clip, rel[span], lw.rel_l2_clip, k[span], v[span],
-            q, r, k_cache, ksf_cache, v_cache, positions[span], requests[span], state_rows, page_table, ring_len,
-            cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, False,
-            cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps,
-        )
-        op_attn_prefill_k4v8(
-            q, r, lw.rpb_rows, sinks[span], k_cache, ksf_cache, v_cache, state_rows, start, live, cu_q, page_table,
-            gated[span], ring_len, cfg.sliding_window, step, qk_scale, qg_gate=qg[span],
-        )
+        if vsf_cache is not None:
+            op_qkv_prep_write_k4v4_fused(
+                qg[span], lw.q_l2_clip, rel[span], lw.rel_l2_clip, k[span], v[span],
+                q, r, k_cache, ksf_cache, v_cache, vsf_cache,
+                positions[span], requests[span], state_rows, page_table, ring_len,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, False,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps,
+            )
+            op_attn_prefill_k4v4(
+                q, r, lw.rpb_rows, sinks[span], k_cache, ksf_cache, v_cache, vsf_cache,
+                state_rows, start, live, cu_q, page_table,
+                gated[span], ring_len, cfg.sliding_window, step, qk_scale, qg_gate=qg[span],
+            )
+        else:
+            op_qkv_prep_write_k4v8_fused(
+                qg[span], lw.q_l2_clip, rel[span], lw.rel_l2_clip, k[span], v[span],
+                q, r, k_cache, ksf_cache, v_cache, positions[span], requests[span], state_rows, page_table, ring_len,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, False,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps,
+            )
+            op_attn_prefill_k4v8(
+                q, r, lw.rpb_rows, sinks[span], k_cache, ksf_cache, v_cache, state_rows, start, live, cu_q, page_table,
+                gated[span], ring_len, cfg.sliding_window, step, qk_scale, qg_gate=qg[span],
+            )
     return gated
 
 
@@ -599,28 +617,48 @@ class PreparedInkling2MiniDecoder:
             if commit_sconv:
                 del k_proj, v_proj
 
-            # 4. Single-launch fused Q(strided from qg)/Rel clip+logscale & K4_int4 + FP8-V write
-            k_cache, ksf_cache, v_cache, ring_len = self.pool.kv_caches(visit)
+            # 4. Single-launch fused Q(strided from qg)/Rel clip+logscale & K4_int4 + (FP8-V or V4_int4) write
+            use_k4v4 = getattr(self.pool, "kv_mode", "k4v8") == "k4v4"
+            if use_k4v4:
+                k_cache, ksf_cache, v_cache, vsf_cache, ring_len = self.pool.kv_caches_k4v4(visit)
+            else:
+                k_cache, ksf_cache, v_cache, ring_len = self.pool.kv_caches(visit)
+                vsf_cache = None
             if local and local_slices:
                 gated = _sliced_local_attention(
                     cfg, lw, local_slices, qg, rel_raw, sinks, k_conv, v_conv,
                     (k_cache, ksf_cache, v_cache, ring_len), positions_i64, req_i32,
                     state_rows_i32, page_table_i32, self.qk_scale,
+                    vsf_cache=vsf_cache,
                 )
             else:
                 q_ready = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
                 rel_ready = torch.empty((T, Hq, Dr), dtype=torch.bfloat16, device=self.device)
-                op_qkv_prep_write_k4v8_fused(
-                    qg, lw.q_l2_clip,
-                    rel_raw, lw.rel_l2_clip,
-                    k_conv.view(T, Hkv, D), v_conv.view(T, Hkv, D),
-                    q_ready, rel_ready,
-                    k_cache, ksf_cache, v_cache,
-                    positions_i64, req_i32, state_rows_i32, page_table_i32,
-                    ring_len,
-                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-                    not local, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, eps,
-                )
+                if use_k4v4:
+                    assert vsf_cache is not None
+                    op_qkv_prep_write_k4v4_fused(
+                        qg, lw.q_l2_clip,
+                        rel_raw, lw.rel_l2_clip,
+                        k_conv.view(T, Hkv, D), v_conv.view(T, Hkv, D),
+                        q_ready, rel_ready,
+                        k_cache, ksf_cache, v_cache, vsf_cache,
+                        positions_i64, req_i32, state_rows_i32, page_table_i32,
+                        ring_len,
+                        cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                        not local, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, eps,
+                    )
+                else:
+                    op_qkv_prep_write_k4v8_fused(
+                        qg, lw.q_l2_clip,
+                        rel_raw, lw.rel_l2_clip,
+                        k_conv.view(T, Hkv, D), v_conv.view(T, Hkv, D),
+                        q_ready, rel_ready,
+                        k_cache, ksf_cache, v_cache,
+                        positions_i64, req_i32, state_rows_i32, page_table_i32,
+                        ring_len,
+                        cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                        not local, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, eps,
+                    )
             del rel_raw, k_conv, v_conv
 
             # 5 & 6. Attention + Strided sigmoid head gate -> wo_ud
@@ -631,13 +669,23 @@ class PreparedInkling2MiniDecoder:
             if is_decode or is_verify:
                 assert partial_o is not None and partial_ml is not None
                 attn_out = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
-                op_attn_verify_k4v8(
-                    q_ready, rel_ready, lw.rpb_rows, sinks,
-                    k_cache, ksf_cache, v_cache,
-                    state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
-                    partial_o, partial_ml, attn_out,
-                    ring_len, window_size, m.max_query_tokens, verify_splits, self.qk_scale,
-                )
+                if use_k4v4:
+                    assert vsf_cache is not None
+                    op_attn_verify_k4v4(
+                        q_ready, rel_ready, lw.rpb_rows, sinks,
+                        k_cache, ksf_cache, v_cache, vsf_cache,
+                        state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                        partial_o, partial_ml, attn_out,
+                        ring_len, window_size, m.max_query_tokens, verify_splits, self.qk_scale,
+                    )
+                else:
+                    op_attn_verify_k4v8(
+                        q_ready, rel_ready, lw.rpb_rows, sinks,
+                        k_cache, ksf_cache, v_cache,
+                        state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                        partial_o, partial_ml, attn_out,
+                        ring_len, window_size, m.max_query_tokens, verify_splits, self.qk_scale,
+                    )
                 del q_ready, rel_ready, sinks, wr_sink_out
                 q8_wo = torch.empty((q8_32_bytes(T, q_width),), dtype=torch.uint8, device=self.device)
                 op_fused_sigmoid_gate_quantize_q8_32(attn_out.view(T, q_width), qg, q8_wo, False)
@@ -647,25 +695,44 @@ class PreparedInkling2MiniDecoder:
             elif T >= 128:
                 if not (local and local_slices):
                     gated = torch.empty((T, Hq, D), dtype=torch.bfloat16, device=self.device)
-                    op_attn_prefill_k4v8(
-                        q_ready, rel_ready, lw.rpb_rows, sinks,
-                        k_cache, ksf_cache, v_cache,
-                        state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
-                        gated, ring_len, window_size, m.max_query_tokens, self.qk_scale,
-                        qg_gate=qg,
-                    )
+                    if use_k4v4:
+                        assert vsf_cache is not None
+                        op_attn_prefill_k4v4(
+                            q_ready, rel_ready, lw.rpb_rows, sinks,
+                            k_cache, ksf_cache, v_cache, vsf_cache,
+                            state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                            gated, ring_len, window_size, m.max_query_tokens, self.qk_scale,
+                            qg_gate=qg,
+                        )
+                    else:
+                        op_attn_prefill_k4v8(
+                            q_ready, rel_ready, lw.rpb_rows, sinks,
+                            k_cache, ksf_cache, v_cache,
+                            state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                            gated, ring_len, window_size, m.max_query_tokens, self.qk_scale,
+                            qg_gate=qg,
+                        )
                     del q_ready, rel_ready
                 del sinks, wr_sink_out, qg
                 attn_raw = pl.wo_ud(gated.view(T, q_width), d_active_m=d_active_m)
                 del gated
             else:
                 attn_out = torch.zeros((T, Hq, D), dtype=torch.bfloat16, device=self.device)
-                op_attn_prefill_k4v8(
-                    q_ready, rel_ready, lw.rpb_rows, sinks,
-                    k_cache, ksf_cache, v_cache,
-                    state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
-                    attn_out, ring_len, window_size, m.max_query_tokens, self.qk_scale,
-                )
+                if use_k4v4:
+                    assert vsf_cache is not None
+                    op_attn_prefill_k4v4(
+                        q_ready, rel_ready, lw.rpb_rows, sinks,
+                        k_cache, ksf_cache, v_cache, vsf_cache,
+                        state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                        attn_out, ring_len, window_size, m.max_query_tokens, self.qk_scale,
+                    )
+                else:
+                    op_attn_prefill_k4v8(
+                        q_ready, rel_ready, lw.rpb_rows, sinks,
+                        k_cache, ksf_cache, v_cache,
+                        state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
+                        attn_out, ring_len, window_size, m.max_query_tokens, self.qk_scale,
+                    )
                 del q_ready, rel_ready, sinks, wr_sink_out
                 q8_wo = torch.empty((q8_32_bytes(T, q_width),), dtype=torch.uint8, device=self.device)
                 op_fused_sigmoid_gate_quantize_q8_32(attn_out.view(T, q_width), qg, q8_wo, False)
