@@ -6,9 +6,17 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from pathlib import Path
 import torch
 from torch.utils.cpp_extension import load as load_cpp_extension
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - CPU-only hosts without Triton
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
 
 from ignition.preparation.persistent import persistent_empty
 
@@ -343,6 +351,119 @@ class PTQ1Workspace:
         return ()
 
 
+if triton is not None:
+
+    @triton.jit
+    def _fwht_512_step(x, H: tl.constexpr):
+        GROUPS: tl.constexpr = 512 // (2 * H)
+        t = tl.reshape(x, (GROUPS, 2, H))
+        t = tl.trans(t, (0, 2, 1))
+        a, b = tl.split(t)
+        y = tl.join(a + b, a - b)
+        y = tl.trans(y, (0, 2, 1))
+        return tl.reshape(y, (512,))
+
+    @triton.jit
+    def _fwht_512_bf16_kernel(
+        src_ptr,
+        dst_ptr,
+        signs_ptr,
+        n_blocks,
+        n_blk_per_row,
+        HAS_SIGNS: tl.constexpr,
+        INVERSE: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        if pid >= n_blocks:
+            return
+        offs = tl.arange(0, 512)
+        v = tl.load(src_ptr + pid * 512 + offs).to(tl.float32) * 0.04419417382415922
+        if HAS_SIGNS and not INVERSE:
+            blk = pid % n_blk_per_row
+            s = tl.load(signs_ptr + blk * 512 + offs).to(tl.float32)
+            v = v * s
+        v = _fwht_512_step(v, 1)
+        v = _fwht_512_step(v, 2)
+        v = _fwht_512_step(v, 4)
+        v = _fwht_512_step(v, 8)
+        v = _fwht_512_step(v, 16)
+        v = _fwht_512_step(v, 32)
+        v = _fwht_512_step(v, 64)
+        v = _fwht_512_step(v, 128)
+        v = _fwht_512_step(v, 256)
+        if HAS_SIGNS and INVERSE:
+            blk = pid % n_blk_per_row
+            s = tl.load(signs_ptr + blk * 512 + offs).to(tl.float32)
+            v = v * s
+        tl.store(dst_ptr + pid * 512 + offs, v.to(tl.bfloat16))
+
+
+def _fwht_block_cpu(
+    x: torch.Tensor,
+    signs: torch.Tensor | None,
+    *,
+    block_size: int,
+    inverse: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    K = x.shape[-1]
+    if K <= 0 or K % block_size != 0:
+        raise ValueError(f"FWHT-{block_size} requires positive last dim divisible by {block_size}, got {K}")
+    n_blk = K // block_size
+    rows = x.reshape(-1, block_size).float() * (1.0 / math.sqrt(block_size))
+    if signs is not None and not inverse:
+        s_rep = signs.float().view(n_blk, block_size).repeat((rows.shape[0] // n_blk, 1))
+        rows = rows * s_rep
+    h = 1
+    while h < block_size:
+        rows = rows.view(-1, block_size // (2 * h), 2, h)
+        a, b = rows[:, :, 0, :], rows[:, :, 1, :]
+        rows = torch.stack((a + b, a - b), dim=2).reshape(-1, block_size)
+        h *= 2
+    if signs is not None and inverse:
+        s_rep = signs.float().view(n_blk, block_size).repeat((rows.shape[0] // n_blk, 1))
+        rows = rows * s_rep
+    res = rows.to(x.dtype).view_as(x)
+    if out is None:
+        return res
+    out.copy_(res)
+    return out
+
+
+def fwht_512(
+    x: torch.Tensor,
+    signs: torch.Tensor | None,
+    *,
+    inverse: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    K = x.shape[-1]
+    if K <= 0 or K % 512 != 0:
+        raise ValueError(f"FWHT-512 requires positive last dim divisible by 512, got {K}")
+    if x.device.type != "cuda":
+        return _fwht_block_cpu(x, signs, block_size=512, inverse=inverse, out=out)
+    src = x.contiguous()
+    if out is None:
+        out = torch.empty_like(src)
+    elif not out.is_contiguous():
+        raise ValueError("fwht_512 requires contiguous out tensor on CUDA")
+    n_blk_per_row = K // 512
+    n_blocks = src.numel() // 512
+    has_signs = signs is not None
+    signs_arg = signs.contiguous() if has_signs else src
+    torch.library.wrap_triton(_fwht_512_bf16_kernel)[(n_blocks,)](
+        src,
+        out,
+        signs_arg,
+        n_blocks,
+        n_blk_per_row,
+        HAS_SIGNS=has_signs,
+        INVERSE=bool(inverse),
+        num_warps=4,
+    )
+    return out
+
+
 def fwht_1024(
     x: torch.Tensor,
     signs: torch.Tensor | None,
@@ -350,6 +471,8 @@ def fwht_1024(
     inverse: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if x.device.type != "cuda":
+        return _fwht_block_cpu(x, signs, block_size=1024, inverse=inverse, out=out)
     if out is None:
         out = torch.empty_like(x)
     op_fwht_1024_bf16(x.contiguous(), signs, inverse, out)
@@ -374,11 +497,35 @@ def ptq1_0_embedding(
     vocab_size: int,
     hidden_size: int,
     signs: torch.Tensor | None = None,
+    hadamard_block_size: int = 1024,
 ) -> torch.Tensor:
-    out = torch.empty((ids.numel(), hidden_size), dtype=torch.bfloat16, device=w_ptq1.device)
-    op_ptq1_0_embedding_bf16(w_ptq1, ids.contiguous(), out, vocab_size)
+    if w_ptq1.device.type != "cuda":
+        from hyperflare_jetson_recipes.gguf_reader import _dequantize_ptq1_0_cpu
+
+        row_bytes = (hidden_size // 128) * 28
+        flat_ids = ids.reshape(-1).to(torch.int64)
+        out = torch.zeros((flat_ids.numel(), hidden_size), dtype=torch.bfloat16)
+        valid = (flat_ids >= 0) & (flat_ids < vocab_size)
+        if valid.any():
+            rows_u8 = w_ptq1.view(vocab_size, row_bytes)[flat_ids[valid]].contiguous()
+            out[valid] = _dequantize_ptq1_0_cpu(
+                memoryview(rows_u8.numpy()),
+                (int(valid.sum().item()), hidden_size),
+            ).to(torch.bfloat16)
+    else:
+        out = torch.empty((ids.numel(), hidden_size), dtype=torch.bfloat16, device=w_ptq1.device)
+        op_ptq1_0_embedding_bf16(w_ptq1, ids.contiguous(), out, vocab_size)
     if signs is not None:
-        fwht_1024(out, signs, inverse=True, out=out)
+        if hadamard_block_size == 512:
+            fwht_512(out, signs, inverse=True, out=out)
+        elif hadamard_block_size == 1024:
+            fwht_1024(out, signs, inverse=True, out=out)
+        elif hadamard_block_size == 4096:
+            from .pq2_q8_linear import fwht_4096
+
+            fwht_4096(out, signs, inverse=True, out=out)
+        else:
+            raise ValueError(f"Unsupported PTQ1_0 embedding Hadamard block size: {hadamard_block_size}")
     return out
 
 
@@ -506,13 +653,17 @@ class PTQ1Linear:
         signs: torch.Tensor | None,
         workspace: PTQ1Workspace,
         gdn_v_perm: tuple[int, int, int] | None = None,
+        hadamard_block_size: int = 1024,
     ):
+        if signs is not None and hadamard_block_size not in (512, 1024, 4096):
+            raise ValueError(f"PTQ1Linear supports hadamard_block_size in (512, 1024, 4096), got {hadamard_block_size}")
         self.data = data
         self.out_features = out_features
         self.in_features = in_features
         self.signs = signs
         self.workspace = workspace
         self.gdn_v_perm = gdn_v_perm
+        self.hadamard_block_size = hadamard_block_size
 
     def __call__(
         self,
@@ -538,7 +689,16 @@ class PTQ1Linear:
                     src = src.view(M, rep, nk, hd).transpose(1, 2).contiguous().view(M, K)
                 q8 = torch.empty((q8_128_bytes(M, K),), dtype=torch.uint8, device=x.device)
                 if self.signs is not None:
-                    op_fused_fwht_1024_q8_pt_bf16(src.contiguous(), self.signs, q8)
+                    if self.hadamard_block_size == 512:
+                        rot = fwht_512(src.contiguous(), self.signs)
+                        op_quantize_q8_128_pt_bf16(rot, q8)
+                    elif self.hadamard_block_size == 4096:
+                        from .pq2_q8_linear import fwht_4096
+
+                        rot = fwht_4096(src.contiguous(), self.signs)
+                        op_quantize_q8_128_pt_bf16(rot, q8)
+                    else:
+                        op_fused_fwht_1024_q8_pt_bf16(src.contiguous(), self.signs, q8)
                 else:
                     op_quantize_q8_128_pt_bf16(src.contiguous(), q8)
             op_ptq1_0_mmvq_bf16(self.data, q8, out, K)
@@ -552,9 +712,16 @@ class PTQ1Linear:
                 rep, nk, hd = self.gdn_v_perm
                 src = src.view(M, rep, nk, hd).transpose(1, 2).contiguous().view(M, K)
             if self.signs is not None:
-                rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
-                op_fwht_1024_bf16(src.contiguous(), self.signs, False, rot)
-                src = rot
+                if self.hadamard_block_size == 512:
+                    src = fwht_512(src.contiguous(), self.signs)
+                elif self.hadamard_block_size == 4096:
+                    from .pq2_q8_linear import fwht_4096
+
+                    src = fwht_4096(src.contiguous(), self.signs)
+                else:
+                    rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
+                    op_fwht_1024_bf16(src.contiguous(), self.signs, False, rot)
+                    src = rot
 
         max_elems = self.workspace.max_dequant_elems
         chunk_rows = max(64, (max_elems // K) & ~63)
@@ -585,12 +752,16 @@ class PTQ1SwiGLU:
         *,
         signs: torch.Tensor | None,
         workspace: PTQ1Workspace,
+        hadamard_block_size: int = 1024,
     ):
+        if signs is not None and hadamard_block_size not in (512, 1024, 4096):
+            raise ValueError(f"PTQ1SwiGLU supports hadamard_block_size in (512, 1024, 4096), got {hadamard_block_size}")
         self.up_gate_data = up_gate_data
         self.out_features = out_features
         self.in_features = in_features
         self.signs = signs
         self.workspace = workspace
+        self.hadamard_block_size = hadamard_block_size
 
     def __call__(
         self,
@@ -609,7 +780,16 @@ class PTQ1SwiGLU:
             if q8 is None:
                 q8 = torch.empty((q8_128_bytes(M, K),), dtype=torch.uint8, device=x.device)
                 if self.signs is not None:
-                    op_fused_fwht_1024_q8_pt_bf16(x.contiguous(), self.signs, q8)
+                    if self.hadamard_block_size == 512:
+                        rot = fwht_512(x.contiguous(), self.signs)
+                        op_quantize_q8_128_pt_bf16(rot, q8)
+                    elif self.hadamard_block_size == 4096:
+                        from .pq2_q8_linear import fwht_4096
+
+                        rot = fwht_4096(x.contiguous(), self.signs)
+                        op_quantize_q8_128_pt_bf16(rot, q8)
+                    else:
+                        op_fused_fwht_1024_q8_pt_bf16(x.contiguous(), self.signs, q8)
                 else:
                     op_quantize_q8_128_pt_bf16(x.contiguous(), q8)
             op_ptq1_0_mmvq_swiglu_packed_bf16(self.up_gate_data, q8, out, K)
@@ -618,9 +798,16 @@ class PTQ1SwiGLU:
         src = pre_rotated_bf16
         if src is None:
             if self.signs is not None:
-                rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
-                op_fwht_1024_bf16(x.contiguous(), self.signs, False, rot)
-                src = rot
+                if self.hadamard_block_size == 512:
+                    src = fwht_512(x.contiguous(), self.signs)
+                elif self.hadamard_block_size == 4096:
+                    from .pq2_q8_linear import fwht_4096
+
+                    src = fwht_4096(x.contiguous(), self.signs)
+                else:
+                    rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
+                    op_fwht_1024_bf16(x.contiguous(), self.signs, False, rot)
+                    src = rot
             else:
                 src = x
         max_elems = self.workspace.max_dequant_elems

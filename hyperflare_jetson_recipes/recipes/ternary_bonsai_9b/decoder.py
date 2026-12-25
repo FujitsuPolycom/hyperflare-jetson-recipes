@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen3.5-9B hybrid decoder for Ternary Bonsai 2 9B (aligned PQ2_0 + FWHT-4096 + K4V8 FA2SM87 + Vision + DFlash2)."""
+"""Qwen3.5-4B/9B hybrid decoder for Ternary Bonsai 2 (PTQ1_0 / PQ2_0 + FWHT-512/1024/4096 + K4V8 FA2SM87 + Vision + DFlash2)."""
 
 from __future__ import annotations
 
@@ -19,32 +19,41 @@ from hyperflare_jetson_recipes.components.gated_delta_sm87 import gdn_forward
 from hyperflare_jetson_recipes.components.pq2_q8_linear import (
     PQ2Linear,
     PQ2SwiGLU,
+    fwht_4096,
     op_fused_attn_sigmoid_gate_fwht_4096_q8_128,
     op_fused_fwht_4096_q8_128_bf16,
     op_fused_gdn_norm_gate_perm_fwht_4096_q8_128,
     op_fused_norm_fwht_4096_q8_128_bf16,
-    op_fwht_4096_bf16,
     op_quantize_q8_128_pq2_bf16,
     pq2_embedding,
     q8_128_pq2_bytes,
 )
 from hyperflare_jetson_recipes.components.ptq1_0_linear import (
+    PTQ1Linear,
+    PTQ1SwiGLU,
     PTQ1Workspace,
     fused_add_rmsnorm,
+    fwht_512,
+    fwht_1024,
     op_fused_add_rrms_bf16,
     op_fused_attn_sigmoid_gate_bf16,
+    op_fused_fwht_1024_q8_pt_bf16,
+    op_fused_norm_fwht_q8_bf16,
+    op_quantize_q8_128_pt_bf16,
     op_small_q8_g128_gemv,
     op_small_q8_g128_gemv_norm,
+    ptq1_0_embedding,
+    q8_128_bytes,
 )
 from hyperflare_jetson_recipes.components.runtime_helpers import rotary_positions
 
 from .config import Bonsai9BConfig, PAGE_TOKENS, rotary_axes
 from .pool import ContinuationPool
-from .weights import Bonsai9BLayerWeights, Bonsai9BWeights, PQ2Weight
+from .weights import Bonsai9BLayerWeights, Bonsai9BWeights, PQ2Weight, PTQ1Weight, TrunkWeight
 
 
 class PreparedBonsai9BDecoder:
-    """Single-GPU SM87 Ternary Bonsai 2 9B decoder (24 GDN + 8 vendored FA2SM87 K4V8 GQA)."""
+    """Single-GPU SM87 Ternary Bonsai 2 4B/9B decoder (24 GDN + 8 vendored FA2SM87 K4V8 GQA)."""
 
     def __init__(
         self,
@@ -70,15 +79,35 @@ class PreparedBonsai9BDecoder:
         self.vision_state = vision_state
         self.capture_target_layers = tuple(capture_target_layers)
         self._tap_cols = {layer_idx: i * self.config.hidden for i, layer_idx in enumerate(self.capture_target_layers)}
+        self.is_pq2 = isinstance(weights.token_embd, PQ2Weight)
 
         cfg = self.config
+        had_blk = cfg.hadamard_block_size
         inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.rope_dim, 2, dtype=torch.float32) / cfg.rope_dim))
         self.inv_freq = persistent_copy(inv_freq.to(device))
         self.rotary_axes = persistent_copy(rotary_axes(cfg.rotary_sections, cfg.rope_dim // 2).to(device))
 
-        def make_lin(w: PQ2Weight) -> PQ2Linear:
+        def make_lin(w: TrunkWeight) -> PQ2Linear | PTQ1Linear:
             signs = weights.hadamard_signs.get(w.in_features) if w.hadamard else None
-            return PQ2Linear(w.qs, w.scales, w.out_features, w.in_features, signs=signs, workspace=ptq1_ws)
+            if isinstance(w, PQ2Weight):
+                return PQ2Linear(
+                    w.qs,
+                    w.scales,
+                    w.out_features,
+                    w.in_features,
+                    signs=signs,
+                    workspace=ptq1_ws,
+                    hadamard_block_size=had_blk,
+                )
+            assert isinstance(w, PTQ1Weight)
+            return PTQ1Linear(
+                w.data,
+                w.out_features,
+                w.in_features,
+                signs=signs,
+                workspace=ptq1_ws,
+                hadamard_block_size=had_blk,
+            )
 
         self.lm_head = make_lin(weights.output_head)
 
@@ -103,52 +132,111 @@ class PreparedBonsai9BDecoder:
         attn_idx = 0
         for lw in weights.layers:
             signs_h = weights.hadamard_signs.get(cfg.hidden) if lw.ffn_up_gate.hadamard else None
-            ops: dict = {
-                "w": lw,
-                "ffn_swiglu": PQ2SwiGLU(
+            if isinstance(lw.ffn_up_gate, PQ2Weight):
+                ffn_swiglu: PQ2SwiGLU | PTQ1SwiGLU = PQ2SwiGLU(
                     lw.ffn_up_gate.qs,
                     lw.ffn_up_gate.scales,
                     lw.ffn_up_gate.out_features,
                     lw.ffn_up_gate.in_features,
                     signs=signs_h,
                     workspace=ptq1_ws,
-                ),
+                    hadamard_block_size=had_blk,
+                )
+            else:
+                ffn_swiglu = PTQ1SwiGLU(
+                    lw.ffn_up_gate.data,
+                    lw.ffn_up_gate.out_features,
+                    lw.ffn_up_gate.in_features,
+                    signs=signs_h,
+                    workspace=ptq1_ws,
+                    hadamard_block_size=had_blk,
+                )
+            ops: dict = {
+                "w": lw,
+                "ffn_swiglu": ffn_swiglu,
                 "ffn_down": make_lin(lw.ffn_down),
             }
             if lw.kind == "full_attention":
+                assert lw.attn_qkv_packed is not None and lw.attn_output is not None
                 ops["attn_qkv"] = make_lin(lw.attn_qkv_packed)
                 ops["attn_output"] = make_lin(lw.attn_output)
                 ops["attn_layer_idx"] = attn_idx
                 attn_idx += 1
             else:
+                assert lw.attn_qkvz_packed is not None and lw.ssm_out is not None
                 ops["attn_qkvz"] = make_lin(lw.attn_qkvz_packed)
                 ops["ssm_out"] = make_lin(lw.ssm_out)
                 ops["gdn_layer_idx"] = lw.index
             self.layer_ops.append(ops)
 
+    def _rotate_bf16(self, x: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
+        had_blk = self.config.hadamard_block_size
+        if had_blk == 4096:
+            return fwht_4096(x.contiguous(), signs)
+        if had_blk == 1024:
+            return fwht_1024(x.contiguous(), signs)
+        return fwht_512(x.contiguous(), signs)
+
     def _rotate_and_quantize(self, x: torch.Tensor, signs: torch.Tensor | None):
         M, K = x.shape
-        if M <= 16 or (K % 512 == 0 and K >= 512):
-            q8 = torch.empty((q8_128_pq2_bytes(M, K),), dtype=torch.uint8, device=x.device)
+        had_blk = self.config.hadamard_block_size
+        if self.is_pq2:
+            if M <= 16 or (K % 512 == 0 and K >= 512):
+                q8 = torch.empty((q8_128_pq2_bytes(M, K),), dtype=torch.uint8, device=x.device)
+                if signs is not None:
+                    if had_blk == 4096:
+                        op_fused_fwht_4096_q8_128_bf16(x.contiguous(), signs, q8)
+                    else:
+                        rot = self._rotate_bf16(x, signs)
+                        op_quantize_q8_128_pq2_bf16(rot, q8)
+                else:
+                    op_quantize_q8_128_pq2_bf16(x.contiguous(), q8)
+                return q8, None
             if signs is not None:
-                op_fused_fwht_4096_q8_128_bf16(x.contiguous(), signs, q8)
+                return None, self._rotate_bf16(x, signs)
+            return None, x.contiguous()
+
+        if M <= 8 or (K % 512 == 0 and K >= 512):
+            q8 = torch.empty((q8_128_bytes(M, K),), dtype=torch.uint8, device=x.device)
+            if signs is not None:
+                if had_blk == 1024:
+                    op_fused_fwht_1024_q8_pt_bf16(x.contiguous(), signs, q8)
+                else:
+                    rot = self._rotate_bf16(x, signs)
+                    op_quantize_q8_128_pt_bf16(rot, q8)
             else:
-                op_quantize_q8_128_pq2_bf16(x.contiguous(), q8)
+                op_quantize_q8_128_pt_bf16(x.contiguous(), q8)
             return q8, None
         if signs is not None:
-            rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
-            op_fwht_4096_bf16(x.contiguous(), signs, False, rot)
-            return None, rot
+            return None, self._rotate_bf16(x, signs)
         return None, x.contiguous()
 
     def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         M = hidden.shape[0]
-        if self.lm_head.signs is not None and (M <= 16 or self.config.hidden % 512 == 0):
+        had_blk = self.config.hadamard_block_size
+        if (
+            self.is_pq2
+            and had_blk == 4096
+            and self.lm_head.signs is not None
+            and (M <= 16 or self.config.hidden % 512 == 0)
+        ):
             src = hidden.contiguous()
             rrms = torch.empty((M,), dtype=torch.float32, device=src.device)
             op_fused_add_rrms_bf16(src, None, rrms, float(self.config.rms_norm_eps))
             q8 = torch.empty((q8_128_pq2_bytes(M, self.config.hidden),), dtype=torch.uint8, device=src.device)
             op_fused_norm_fwht_4096_q8_128_bf16(src, rrms, self.weights.output_norm, self.lm_head.signs, q8)
+            return self.lm_head(src, pre_rotated_q8=q8)
+        if (
+            (not self.is_pq2)
+            and had_blk == 1024
+            and self.lm_head.signs is not None
+            and (M <= 8 or self.config.hidden % 512 == 0)
+        ):
+            src = hidden.contiguous()
+            rrms = torch.empty((M,), dtype=torch.float32, device=src.device)
+            op_fused_add_rrms_bf16(src, None, rrms, float(self.config.rms_norm_eps))
+            q8 = torch.empty((q8_128_bytes(M, self.config.hidden),), dtype=torch.uint8, device=src.device)
+            op_fused_norm_fwht_q8_bf16(src, rrms, self.weights.output_norm, self.lm_head.signs, q8)
             return self.lm_head(src, pre_rotated_q8=q8)
         normed = torch.empty_like(hidden)
         fused_add_rmsnorm(hidden, None, self.weights.output_norm, normed, self.config.rms_norm_eps)
@@ -159,14 +247,25 @@ class PreparedBonsai9BDecoder:
         w = self.weights
 
         emb_signs = w.hadamard_signs.get(cfg.hidden) if w.token_embd_inverse_hadamard else None
-        hidden = pq2_embedding(
-            w.token_embd.qs,
-            w.token_embd.scales,
-            metadata.token_ids,
-            vocab_size=cfg.vocabulary,
-            hidden_size=cfg.hidden,
-            signs=emb_signs,
-        )
+        if isinstance(w.token_embd, PQ2Weight):
+            hidden = pq2_embedding(
+                w.token_embd.qs,
+                w.token_embd.scales,
+                metadata.token_ids,
+                vocab_size=cfg.vocabulary,
+                hidden_size=cfg.hidden,
+                signs=emb_signs,
+                hadamard_block_size=cfg.hadamard_block_size,
+            )
+        else:
+            hidden = ptq1_0_embedding(
+                w.token_embd.data,
+                metadata.token_ids,
+                vocab_size=cfg.vocabulary,
+                hidden_size=cfg.hidden,
+                signs=emb_signs,
+                hadamard_block_size=cfg.hadamard_block_size,
+            )
         if self.vision_state is not None:
             self.vision_state.inject(metadata, hidden)
 
@@ -204,10 +303,15 @@ class PreparedBonsai9BDecoder:
         )
 
         delta = None
-        use_rrms_fused = hidden_signs is not None and (self.tokens <= 16 or cfg.hidden % 512 == 0)
+        use_rrms_fused_4096 = (
+            self.is_pq2
+            and cfg.hadamard_block_size == 4096
+            and hidden_signs is not None
+            and (self.tokens <= 16 or cfg.hidden % 512 == 0)
+        )
         for ops in self.layer_ops:
             lw: Bonsai9BLayerWeights = ops["w"]
-            if use_rrms_fused:
+            if use_rrms_fused_4096:
                 rrms = torch.empty((self.tokens,), dtype=torch.float32, device=self.device)
                 op_fused_add_rrms_bf16(hidden, delta, rrms, float(cfg.rms_norm_eps))
                 q8_in = torch.empty((q8_128_pq2_bytes(self.tokens, cfg.hidden),), dtype=torch.uint8, device=self.device)
@@ -229,7 +333,7 @@ class PreparedBonsai9BDecoder:
                 qkv = qkvz[:, :gdn_qkv_w]
                 z = qkvz[:, gdn_qkv_w:]
                 ab = torch.empty((self.tokens, 2 * v_heads), dtype=torch.bfloat16, device=self.device)
-                if use_rrms_fused:
+                if use_rrms_fused_4096:
                     op_small_q8_g128_gemv_norm(
                         hidden, rrms, lw.attn_norm, lw.ssm_alpha_beta.qs, lw.ssm_alpha_beta.scales, ab
                     )
@@ -241,8 +345,11 @@ class PreparedBonsai9BDecoder:
                 conv_out = torch.empty((self.tokens, cfg.gdn_conv_channels), dtype=torch.bfloat16, device=self.device)
                 gdn_buf = torch.empty((self.tokens, v_heads, cfg.ssm_head_dim), dtype=torch.bfloat16, device=self.device)
                 ssm_out_op = ops["ssm_out"]
-                use_fused_gdn_q8 = ssm_out_op.signs is not None and (
-                    self.tokens <= 16 or (v_heads * cfg.ssm_head_dim) % 512 == 0
+                use_fused_gdn_q8 = (
+                    self.is_pq2
+                    and cfg.hadamard_block_size == 4096
+                    and ssm_out_op.signs is not None
+                    and (self.tokens <= 16 or (v_heads * cfg.ssm_head_dim) % 512 == 0)
                 )
                 gdn_res = gdn_forward(
                     qkv, z, alpha, beta,
@@ -309,8 +416,11 @@ class PreparedBonsai9BDecoder:
                 )
                 del attn_q
                 attn_out_op = ops["attn_output"]
-                if attn_out_op.signs is not None and (
-                    self.tokens <= 16 or (cfg.num_heads * cfg.head_dim) % 512 == 0
+                if (
+                    self.is_pq2
+                    and cfg.hadamard_block_size == 4096
+                    and attn_out_op.signs is not None
+                    and (self.tokens <= 16 or (cfg.num_heads * cfg.head_dim) % 512 == 0)
                 ):
                     attn_q8 = torch.empty(
                         (q8_128_pq2_bytes(self.tokens, cfg.num_heads * cfg.head_dim),),
@@ -328,7 +438,7 @@ class PreparedBonsai9BDecoder:
                 del attn_gate, attn_out_buf, attended
             del normed, q8_in, bf16_in
 
-            if use_rrms_fused:
+            if use_rrms_fused_4096:
                 rrms_f = torch.empty((self.tokens,), dtype=torch.float32, device=self.device)
                 op_fused_add_rrms_bf16(hidden, attn_out, rrms_f, float(cfg.rms_norm_eps))
                 q8_f = torch.empty((q8_128_pq2_bytes(self.tokens, cfg.hidden),), dtype=torch.uint8, device=self.device)
@@ -356,7 +466,7 @@ class PreparedBonsai9BDecoder:
                 auxiliary[:, col : col + cfg.hidden].copy_(hidden)
                 delta = None
 
-        if use_rrms_fused and self.lm_head.signs is not None:
+        if use_rrms_fused_4096 and self.lm_head.signs is not None:
             rrms_out = torch.empty((self.tokens,), dtype=torch.float32, device=self.device)
             op_fused_add_rrms_bf16(hidden, delta, rrms_out, float(cfg.rms_norm_eps))
             sample_hidden = hidden[metadata.sample_indices].contiguous()

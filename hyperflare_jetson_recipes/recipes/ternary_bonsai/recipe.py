@@ -5,15 +5,22 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
-from ignition.parameters import SpeculationParameters, VisionParameters
+from ignition.parameters import RecipeParameters, SpeculationParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from .bootstrap import PreparationConfig, TernaryBonsaiParameters, prepare as prepare_model
-from .config import PAGE_TOKENS
-from .vision import FEATURES, MAX_IMAGES, PATCHES
+PAGE_TOKENS = 128
+FEATURES = 512
+PATCHES = 2048
+MAX_IMAGES = 2
+
+
+@dataclass(frozen=True)
+class TernaryBonsaiParameters(RecipeParameters):
+    """Preparation parameters for Ternary Bonsai 2.5 27B on Jetson SM87."""
 
 # Image feature slot: 512 BF16 vectors (2,048 patches / 4 merge) at width 5,120 = 5 MiB.
 VISION_SLOT_BYTES = FEATURES * 5_120 * 2
@@ -27,6 +34,8 @@ VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False, core_storage=None, ranks=None):
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Ternary Bonsai Jetson preparation supports one local GPU")
+    from .bootstrap import PreparationConfig, prepare as prepare_model
+
     kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )

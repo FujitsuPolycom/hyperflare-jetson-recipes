@@ -12,7 +12,14 @@ from torch.utils.cpp_extension import load as load_cpp_extension
 
 from ignition.preparation.persistent import persistent_empty
 
-from .ptq1_0_linear import PTQ1Workspace, op_fused_fwht_1024_q8_pt_bf16, op_fwht_1024_bf16
+from .ptq1_0_linear import (
+    PTQ1Workspace,
+    _fwht_block_cpu,
+    fwht_512,
+    fwht_1024,
+    op_fused_fwht_1024_q8_pt_bf16,
+    op_fwht_1024_bf16,
+)
 from .vit_q2q4 import op_vit_bias_add_inplace_bf16
 
 
@@ -218,6 +225,8 @@ def fwht_4096(
     inverse: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if x.device.type != "cuda":
+        return _fwht_block_cpu(x, signs, block_size=4096, inverse=inverse, out=out)
     if out is None:
         out = torch.empty_like(x)
     op_fwht_4096_bf16(x.contiguous(), signs, inverse, out)
@@ -232,11 +241,34 @@ def pq2_embedding(
     vocab_size: int,
     hidden_size: int,
     signs: torch.Tensor | None = None,
+    hadamard_block_size: int = 4096,
 ) -> torch.Tensor:
-    out = torch.empty((ids.numel(), hidden_size), dtype=torch.bfloat16, device=qs.device)
-    op_pq2_embedding_bf16(qs, scales, ids.contiguous(), out, vocab_size)
+    if qs.device.type != "cuda":
+        bpr = hidden_size // 128
+        flat_ids = ids.reshape(-1).to(torch.int64)
+        out = torch.zeros((flat_ids.numel(), hidden_size), dtype=torch.bfloat16)
+        valid = (flat_ids >= 0) & (flat_ids < vocab_size)
+        if valid.any():
+            v_ids = flat_ids[valid]
+            q_bytes = qs.view(torch.uint8).view(vocab_size, bpr, 32)[v_ids].to(torch.int32)
+            sc = scales.view(vocab_size, bpr)[v_ids].float().unsqueeze(-1)
+            codes = torch.stack(
+                ((q_bytes & 3), ((q_bytes >> 2) & 3), ((q_bytes >> 4) & 3), ((q_bytes >> 6) & 3)),
+                dim=-1,
+            ).reshape(v_ids.numel(), bpr, 128).float() - 1.0
+            out[valid] = (codes * sc).reshape(v_ids.numel(), hidden_size).to(torch.bfloat16)
+    else:
+        out = torch.empty((ids.numel(), hidden_size), dtype=torch.bfloat16, device=qs.device)
+        op_pq2_embedding_bf16(qs, scales, ids.contiguous(), out, vocab_size)
     if signs is not None:
-        fwht_4096(out, signs, inverse=True, out=out)
+        if hadamard_block_size == 4096:
+            fwht_4096(out, signs, inverse=True, out=out)
+        elif hadamard_block_size == 1024:
+            fwht_1024(out, signs, inverse=True, out=out)
+        elif hadamard_block_size == 512:
+            fwht_512(out, signs, inverse=True, out=out)
+        else:
+            raise ValueError(f"Unsupported PQ2_0 embedding Hadamard block size: {hadamard_block_size}")
     return out
 
 
@@ -306,8 +338,40 @@ def quantize_q4_0_from_q8_0_persistent(w_q8_gpu: torch.Tensor, out_features: int
     return qs, scales
 
 
+def quantize_q4_0_from_dense_persistent(
+    w_dense: torch.Tensor,
+    device: torch.device,
+    *,
+    chunk_rows: int = 4096,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize 2D BF16/F16/F32 weight [N, K] into persistent 16B-aligned Q4_0 (qs, scales)."""
+    if w_dense.ndim != 2 or (w_dense.shape[1] % 32) != 0:
+        raise ValueError(f"Q4_0 packing requires 2D weight with K % 32 == 0, got {tuple(w_dense.shape)}")
+    out_features, in_features = int(w_dense.shape[0]), int(w_dense.shape[1])
+    bpr32 = in_features // 32
+    nb32 = out_features * bpr32
+    qs = persistent_empty((nb32 * 4,), torch.int32, device)
+    scales = persistent_empty((nb32,), torch.float16, device)
+    if device.type == "cuda":
+        _sync_default_stream_if_needed(device)
+    for start in range(0, out_features, chunk_rows):
+        end = min(start + chunk_rows, out_features)
+        rows = w_dense[start:end].to(device=device, dtype=torch.float32)
+        wg = rows.reshape(-1, 32)
+        d4_h = (wg.abs().amax(dim=-1) * (1.0 / 7.0)).to(torch.float16)
+        d4 = d4_h.float().unsqueeze(-1)
+        inv_d4 = torch.where(d4 == 0.0, torch.zeros_like(d4), 1.0 / d4)
+        # Shift into non-negative [0, 15] before integer conversion (ARM64 FCVTZU saturates negatives to 0).
+        q_u = (torch.clamp(torch.round(wg * inv_d4), -8.0, 7.0) + 8.0).to(torch.int32)
+        packed_u8 = (q_u[:, :16] | (q_u[:, 16:] << 4)).to(torch.uint8).contiguous()
+        qs[start * bpr32 * 4 : end * bpr32 * 4].copy_(packed_u8.view(-1).view(torch.int32))
+        scales[start * bpr32 : end * bpr32].copy_(d4_h)
+        del rows, wg, d4_h, d4, inv_d4, q_u, packed_u8
+    return qs, scales
+
+
 class PQ2Linear:
-    """Aligned PQ2_0 linear with FWHT-4096: MMVQ/INT8-TC for M<=16, chunked dequant+cuBLAS for M>16."""
+    """Aligned PQ2_0 linear with FWHT-512/1024/4096: MMVQ/INT8-TC for M<=16, chunked dequant+cuBLAS for M>16."""
 
     def __init__(
         self,
@@ -319,7 +383,10 @@ class PQ2Linear:
         signs: torch.Tensor | None,
         workspace: PTQ1Workspace,
         gdn_v_perm: tuple[int, int, int] | None = None,
+        hadamard_block_size: int = 4096,
     ):
+        if signs is not None and hadamard_block_size not in (512, 1024, 4096):
+            raise ValueError(f"PQ2Linear supports hadamard_block_size in (512, 1024, 4096), got {hadamard_block_size}")
         self.qs = qs
         self.scales = scales
         self.out_features = out_features
@@ -327,6 +394,7 @@ class PQ2Linear:
         self.signs = signs
         self.workspace = workspace
         self.gdn_v_perm = gdn_v_perm
+        self.hadamard_block_size = hadamard_block_size
 
     def __call__(
         self,
@@ -352,7 +420,14 @@ class PQ2Linear:
                     src = src.view(M, rep, nk, hd).transpose(1, 2).contiguous().view(M, K)
                 q8 = torch.empty((q8_128_pq2_bytes(M, K),), dtype=torch.uint8, device=x.device)
                 if self.signs is not None:
-                    op_fused_fwht_4096_q8_128_bf16(src.contiguous(), self.signs, q8)
+                    if self.hadamard_block_size == 4096:
+                        op_fused_fwht_4096_q8_128_bf16(src.contiguous(), self.signs, q8)
+                    elif self.hadamard_block_size == 1024:
+                        rot = fwht_1024(src.contiguous(), self.signs)
+                        op_quantize_q8_128_pq2_bf16(rot, q8)
+                    else:
+                        rot = fwht_512(src.contiguous(), self.signs)
+                        op_quantize_q8_128_pq2_bf16(rot, q8)
                 else:
                     op_quantize_q8_128_pq2_bf16(src.contiguous(), q8)
             op_pq2_mmvq_bf16(self.qs, self.scales, q8, out, K)
@@ -366,9 +441,14 @@ class PQ2Linear:
                 rep, nk, hd = self.gdn_v_perm
                 src = src.view(M, rep, nk, hd).transpose(1, 2).contiguous().view(M, K)
             if self.signs is not None:
-                rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
-                op_fwht_4096_bf16(src.contiguous(), self.signs, False, rot)
-                src = rot
+                if self.hadamard_block_size == 4096:
+                    rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
+                    op_fwht_4096_bf16(src.contiguous(), self.signs, False, rot)
+                    src = rot
+                elif self.hadamard_block_size == 1024:
+                    src = fwht_1024(src.contiguous(), self.signs)
+                else:
+                    src = fwht_512(src.contiguous(), self.signs)
 
         max_elems = self.workspace.max_dequant_elems
         chunk_rows = max(64, (max_elems // K) & ~63)
@@ -400,13 +480,17 @@ class PQ2SwiGLU:
         *,
         signs: torch.Tensor | None,
         workspace: PTQ1Workspace,
+        hadamard_block_size: int = 4096,
     ):
+        if signs is not None and hadamard_block_size not in (512, 1024, 4096):
+            raise ValueError(f"PQ2SwiGLU supports hadamard_block_size in (512, 1024, 4096), got {hadamard_block_size}")
         self.up_gate_qs = up_gate_qs
         self.up_gate_scales = up_gate_scales
         self.out_features = out_features
         self.in_features = in_features
         self.signs = signs
         self.workspace = workspace
+        self.hadamard_block_size = hadamard_block_size
 
     def __call__(
         self,
@@ -425,7 +509,14 @@ class PQ2SwiGLU:
             if q8 is None:
                 q8 = torch.empty((q8_128_pq2_bytes(M, K),), dtype=torch.uint8, device=x.device)
                 if self.signs is not None:
-                    op_fused_fwht_4096_q8_128_bf16(x.contiguous(), self.signs, q8)
+                    if self.hadamard_block_size == 4096:
+                        op_fused_fwht_4096_q8_128_bf16(x.contiguous(), self.signs, q8)
+                    elif self.hadamard_block_size == 1024:
+                        rot = fwht_1024(x.contiguous(), self.signs)
+                        op_quantize_q8_128_pq2_bf16(rot, q8)
+                    else:
+                        rot = fwht_512(x.contiguous(), self.signs)
+                        op_quantize_q8_128_pq2_bf16(rot, q8)
                 else:
                     op_quantize_q8_128_pq2_bf16(x.contiguous(), q8)
             op_pq2_mmvq_swiglu_packed_bf16(self.up_gate_qs, self.up_gate_scales, q8, out, K)
@@ -434,9 +525,14 @@ class PQ2SwiGLU:
         src = pre_rotated_bf16
         if src is None:
             if self.signs is not None:
-                rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
-                op_fwht_4096_bf16(x.contiguous(), self.signs, False, rot)
-                src = rot
+                if self.hadamard_block_size == 4096:
+                    rot = torch.empty((M, K), dtype=torch.bfloat16, device=x.device)
+                    op_fwht_4096_bf16(x.contiguous(), self.signs, False, rot)
+                    src = rot
+                elif self.hadamard_block_size == 1024:
+                    src = fwht_1024(x.contiguous(), self.signs)
+                else:
+                    src = fwht_512(x.contiguous(), self.signs)
             else:
                 src = x
 

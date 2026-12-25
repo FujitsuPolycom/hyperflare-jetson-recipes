@@ -33,7 +33,12 @@ from hyperflare_jetson_recipes.components.pq2_q8_linear import (
     op_fused_dflash_qkv_norm_rope_bf16,
     pq2_embedding,
 )
-from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace, fused_add_rmsnorm
+from hyperflare_jetson_recipes.components.ptq1_0_linear import (
+    PTQ1Linear,
+    PTQ1Workspace,
+    fused_add_rmsnorm,
+    ptq1_0_embedding,
+)
 from hyperflare_jetson_recipes.components.runtime_helpers import (
     Metadata,
     PreparedGeneration,
@@ -52,7 +57,7 @@ from hyperflare_jetson_recipes.components.speculation import (
 from .config import Bonsai9BConfig, PAGE_TOKENS, dflash_yarn_inv_freq_and_mscale
 from .decoder import PreparedBonsai9BDecoder
 from .pool import ContinuationPool
-from .weights import Bonsai9BDFlashWeights, Bonsai9BWeights
+from .weights import Bonsai9BDFlashWeights, Bonsai9BWeights, PQ2Weight
 
 
 class PreparedDFlash2Context:
@@ -302,14 +307,25 @@ class PreparedDFlash2Draft:
             )
 
         signs_h = weights.hadamard_signs.get(weights.output_head.in_features) if weights.output_head.hadamard else None
-        self.lm_head = PQ2Linear(
-            weights.output_head.qs,
-            weights.output_head.scales,
-            weights.output_head.out_features,
-            weights.output_head.in_features,
-            signs=signs_h,
-            workspace=ptq1_ws,
-        )
+        if isinstance(weights.output_head, PQ2Weight):
+            self.lm_head: PQ2Linear | PTQ1Linear = PQ2Linear(
+                weights.output_head.qs,
+                weights.output_head.scales,
+                weights.output_head.out_features,
+                weights.output_head.in_features,
+                signs=signs_h,
+                workspace=ptq1_ws,
+                hadamard_block_size=self.config.hadamard_block_size,
+            )
+        else:
+            self.lm_head = PTQ1Linear(
+                weights.output_head.data,
+                weights.output_head.out_features,
+                weights.output_head.in_features,
+                signs=signs_h,
+                workspace=ptq1_ws,
+                hadamard_block_size=self.config.hadamard_block_size,
+            )
 
         self.selector = Q8CandidateSelector(
             Q4Linear(
@@ -344,14 +360,25 @@ class PreparedDFlash2Draft:
         eps = df_cfg.rms_norm_eps
 
         emb_signs = w.hadamard_signs.get(cfg.hidden) if w.token_embd_inverse_hadamard else None
-        hidden = pq2_embedding(
-            w.token_embd.qs,
-            w.token_embd.scales,
-            metadata.token_ids,
-            vocab_size=cfg.vocabulary,
-            hidden_size=cfg.hidden,
-            signs=emb_signs,
-        )
+        if isinstance(w.token_embd, PQ2Weight):
+            hidden = pq2_embedding(
+                w.token_embd.qs,
+                w.token_embd.scales,
+                metadata.token_ids,
+                vocab_size=cfg.vocabulary,
+                hidden_size=cfg.hidden,
+                signs=emb_signs,
+                hadamard_block_size=cfg.hadamard_block_size,
+            )
+        else:
+            hidden = ptq1_0_embedding(
+                w.token_embd.data,
+                metadata.token_ids,
+                vocab_size=cfg.vocabulary,
+                hidden_size=cfg.hidden,
+                signs=emb_signs,
+                hadamard_block_size=cfg.hadamard_block_size,
+            )
 
         rpos = rotary_positions(metadata)
         tpos = (rpos[:, 0] if rpos.ndim == 2 else rpos).clamp_min(0).float()

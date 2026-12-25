@@ -1,26 +1,36 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Ternary Bonsai 2 9B (PQ2_0 + Q8_0 ViT + Q8_0 DFlash2) recipe declaration for Jetson SM87."""
+"""Ternary Bonsai 2 4B & 9B (PTQ1_0 / PQ2_0 + Q2/Q4 GPTQ ViT + Q4_0 DFlash2) recipe declaration for Jetson SM87."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
-from ignition.parameters import SpeculationParameters, VisionParameters
+from ignition.parameters import RecipeParameters, SpeculationParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from .bootstrap import PreparationConfig, TernaryBonsai9BParameters, prepare as prepare_model
-from .config import PAGE_TOKENS
+PAGE_TOKENS = 128
 
-# Image feature slot: 512 BF16 vectors (2,048 patches / 4 merge) at width 4,096 = 4 MiB.
+
+@dataclass(frozen=True)
+class TernaryBonsai9BParameters(RecipeParameters):
+    """Preparation parameters for Ternary Bonsai 2 4B & 9B on Jetson SM87."""
+
+# Image feature slot (9B): 512 BF16 vectors (2,048 patches / 4 merge) at width 4,096 = 4 MiB.
 VISION_SLOT_BYTES = 512 * 4_096 * 2
+# Image feature slot (4B): 512 BF16 vectors at width 2,560 = 2.5 MiB.
+VISION_SLOT_BYTES_4B = 512 * 2_560 * 2
 # Float32 patch upload (2048 * 1536 * 4) + interpolation/position metadata (~12.1 MiB).
 VISION_INPUT_BYTES = 12_714_048
-# Q2_K16 / Q4_A64 GPTQ mmproj weights (~179 MiB).
+# 9B Q2_K16 / Q4_A64 GPTQ mmproj weights (~179 MiB).
 VISION_TOWER_BYTES = 188_000_000
 VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES
+# 4B Q2_K16 / Q4_A64 GPTQ mmproj weights (~128.2 MiB).
+VISION_TOWER_BYTES_4B = 136_000_000
+VISION_BYTES_4B = VISION_TOWER_BYTES_4B + VISION_INPUT_BYTES
 
 
 def prepare(
@@ -35,11 +45,15 @@ def prepare(
     ranks=None,
 ):
     if plan.world_size != 1 or ranks is not None:
-        raise ValueError("Ternary Bonsai 2 9B Jetson preparation supports one local GPU")
+        raise ValueError("Ternary Bonsai 2 Jetson preparation supports one local GPU")
+    from .bootstrap import PreparationConfig, prepare as prepare_model
+
     kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
-    config = PreparationConfig(**kwargs)
+    arch = plan.checkpoint.architecture
+    prefer_quant = "ptq1" if arch == "qwen35_ptq1" else ("pq2" if arch == "qwen35_pq2" else None)
+    config = PreparationConfig(**kwargs, prefer_quant=prefer_quant)
     return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)
 
 
@@ -76,6 +90,37 @@ RECIPE = Recipe(
             device_bytes=2_500_000_000,
             draft_bytes=870_000_000,
             expansion_bytes=256_000_000,
+        ),
+        Checkpoint(
+            alias="ternary-bonsai-2-4b",
+            repository="prism-ml/Ternary-Bonsai-2-4B-gguf",
+            revision="50ebba61be85e5be07e8083db468ace0fc1bac43",
+            architecture="qwen35_ptq1",
+            served_model_name="Ternary-Bonsai-2-4B",
+            stored_bytes=3_200_397_312,
+            device_bytes=1_390_000_000,
+            draft_bytes=460_000_000,
+            expansion_bytes=16_000_000,
+            ranks=MappingProxyType({
+                1: RankCosts(
+                    29_218_048,
+                    2_867_200,
+                    384 << 20,
+                    vision_bytes=VISION_BYTES_4B,
+                    vision_slot_bytes=VISION_SLOT_BYTES_4B,
+                    image_state_row_bytes=29_218_304,
+                ),
+            }),
+            plain_ranks=MappingProxyType({
+                1: RankCosts(
+                    27_989_248,
+                    1_638_400,
+                    384 << 20,
+                    vision_bytes=VISION_BYTES_4B,
+                    vision_slot_bytes=VISION_SLOT_BYTES_4B,
+                    image_state_row_bytes=27_989_504,
+                ),
+            }),
         ),
     ),
     context=262144,

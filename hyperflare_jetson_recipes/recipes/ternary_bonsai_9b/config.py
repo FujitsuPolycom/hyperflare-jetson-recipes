@@ -169,7 +169,11 @@ class Bonsai9BDFlashConfig:
             )
 
 
-def _discover_ggufs(snapshot: str | Path) -> tuple[Path, Path | None, Path | None]:
+def _discover_ggufs(
+    snapshot: str | Path,
+    *,
+    prefer_quant: str | None = None,
+) -> tuple[Path, Path | None, Path | None]:
     p = Path(snapshot).resolve()
     if p.is_file():
         directory = p.parent
@@ -178,13 +182,25 @@ def _discover_ggufs(snapshot: str | Path) -> tuple[Path, Path | None, Path | Non
         directory = p
         all_ggufs = sorted(directory.glob("*.gguf"))
         trunks = [
-            f for f in all_ggufs
-            if "mmproj" not in f.name.lower() and "dflash" not in f.name.lower()
+            f
+            for f in all_ggufs
+            if "mmproj" not in f.name.lower()
+            and "dflash" not in f.name.lower()
+            and "mtp" not in f.name.lower()
         ]
         if not trunks:
             raise FileNotFoundError(f"No trunk .gguf file found in {directory}")
+        if prefer_quant not in (None, "ptq1", "pq2"):
+            raise ValueError(f"Unsupported prefer_quant: {prefer_quant!r}; expected None, 'ptq1', or 'pq2'")
+        ptq1 = [f for f in trunks if "ptq1" in f.name.lower()]
         pq2 = [f for f in trunks if "pq2" in f.name.lower()]
-        trunk = pq2[0] if pq2 else trunks[0]
+        want_ptq1 = prefer_quant == "ptq1" or (
+            prefer_quant is None and any("4b" in f.name.lower() for f in ptq1)
+        )
+        if want_ptq1:
+            trunk = ptq1[0] if ptq1 else (pq2[0] if pq2 else trunks[0])
+        else:
+            trunk = pq2[0] if pq2 else (ptq1[0] if ptq1 else trunks[0])
     else:
         raise FileNotFoundError(f"Snapshot path not found: {p}")
 
@@ -226,6 +242,7 @@ class Bonsai9BConfig:
     bos_token_id: int
     vision: Bonsai9BVisionConfig | None = None
     dflash: Bonsai9BDFlashConfig | None = None
+    tied_output: bool = False
 
     @property
     def layers(self) -> tuple[str, ...]:
@@ -247,8 +264,9 @@ class Bonsai9BConfig:
         dflash: bool = False,
         mmproj_path: str | Path | None = None,
         dflash_path: str | Path | None = None,
+        prefer_quant: str | None = None,
     ) -> Bonsai9BConfig:
-        trunk, discovered_mmproj, discovered_dflash = _discover_ggufs(snapshot)
+        trunk, discovered_mmproj, discovered_dflash = _discover_ggufs(snapshot, prefer_quant=prefer_quant)
         mmproj = Path(mmproj_path).resolve() if mmproj_path is not None else discovered_mmproj
         df = Path(dflash_path).resolve() if dflash_path is not None else discovered_dflash
 
@@ -262,6 +280,12 @@ class Bonsai9BConfig:
             num_layers = int(m["qwen35.block_count"])
             hidden = int(m["qwen35.embedding_length"])
             vocab = len(m["tokenizer.ggml.tokens"])
+            hadamard_block_size = int(m.get("prism.hadamard.block_size", 4096))
+            if hadamard_block_size not in (512, 1024, 4096):
+                raise ValueError(f"Unsupported Prism Hadamard block size: {hadamard_block_size}")
+            if hidden % hadamard_block_size != 0:
+                raise ValueError(f"Trunk hidden {hidden} not divisible by hadamard_block_size {hadamard_block_size}")
+            tied_output = bool(m.get("prism.hadamard.tied_output", "output.weight" not in r.tensors))
 
             vision_cfg = None
             if vision:
@@ -303,10 +327,11 @@ class Bonsai9BConfig:
                 ssm_num_v_heads=int(m["qwen35.ssm.time_step_rank"]),
                 ssm_head_dim=int(m["qwen35.ssm.state_size"]),
                 ssm_inner_size=int(m["qwen35.ssm.inner_size"]),
-                hadamard_block_size=int(m.get("prism.hadamard.block_size", 4096)),
+                hadamard_block_size=hadamard_block_size,
                 gdn_v_grouped=bool(m.get("prism.hadamard.gdn_v_grouped", False)),
                 eos_token_id=int(m.get("tokenizer.ggml.eos_token_id", 248046)),
                 bos_token_id=int(m.get("tokenizer.ggml.bos_token_id", 248044)),
                 vision=vision_cfg,
                 dflash=dflash_cfg,
+                tied_output=tied_output,
             )

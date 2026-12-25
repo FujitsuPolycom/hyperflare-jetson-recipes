@@ -24,9 +24,9 @@ from hyperflare_jetson_recipes.components.vit_q2q4 import (
     Q4A64Linear,
     Q4A64Weight,
     op_vit_bias_add_inplace_bf16,
-    op_vit_rope_pad_72_to_128_bf16,
     quantize_q2_k16_gptq_persistent,
     quantize_q4_a64_gptq_persistent,
+    vit_rope_pad_to_128_bf16,
 )
 from hyperflare_jetson_recipes.gguf_reader import GGUFReader
 
@@ -38,10 +38,6 @@ FEATURES = 512
 PATCHES = 2048
 MAX_IMAGES = 2
 PATCH_CAPACITIES = (2048,)
-
-# Early visual feature blocks (0..4) + final block (26) stay in Q4_A64 (4.5 bpp);
-# middle blocks (5..25) and wide spatial merger (mm.0, mm.2) use Q2_K16 (2.625 bpp) with GPTQ.
-Q4_VIT_BLOCKS = frozenset((0, 1, 2, 3, 4, 26))
 
 
 @dataclass
@@ -170,10 +166,12 @@ def load_vision_weights_q2q4_gptq(
     cfg: Bonsai9BVisionConfig,
     device: torch.device,
     *,
-    q4_blocks: frozenset[int] = Q4_VIT_BLOCKS,
+    q4_blocks: frozenset[int] | None = None,
     merger_q4: bool = False,
 ) -> Bonsai9BVisionWeights:
     """Load mmproj GGUF (F16/BF16/Q8_0), calibrate input Hessians block-by-block, and pack persistent Q2_K16/Q4_A64."""
+    if q4_blocks is None:
+        q4_blocks = frozenset({0, 1, 2, 3, 4, cfg.depth - 1})
     alloc = 0
 
     def move_persistent(t: torch.Tensor) -> torch.Tensor:
@@ -509,15 +507,15 @@ class PreparedBonsai9BVision:
             q_pad = torch.empty((N, H, self.padded_head_dim), dtype=torch.bfloat16, device=self.device)
             k_pad = torch.empty((N, H, self.padded_head_dim), dtype=torch.bfloat16, device=self.device)
             q_raw = ops["qkv"].project_slice(x, 0, hid, apply_bias=False)
-            op_vit_rope_pad_72_to_128_bf16(q_raw, blk.attn_qkv_bias[:hid].contiguous(), cos, sin, q_pad, True)
+            vit_rope_pad_to_128_bf16(q_raw, blk.attn_qkv_bias[:hid].contiguous(), cos, sin, q_pad, D, True)
             del q_raw
             k_raw = ops["qkv"].project_slice(x, hid, 2 * hid, apply_bias=False)
-            op_vit_rope_pad_72_to_128_bf16(k_raw, blk.attn_qkv_bias[hid : 2 * hid].contiguous(), cos, sin, k_pad, True)
+            vit_rope_pad_to_128_bf16(k_raw, blk.attn_qkv_bias[hid : 2 * hid].contiguous(), cos, sin, k_pad, D, True)
             del k_raw
             v_raw = ops["qkv"].project_slice(x, 2 * hid, 3 * hid, apply_bias=False)
             del x
             v_pad = torch.empty((N, H, self.padded_head_dim), dtype=torch.bfloat16, device=self.device)
-            op_vit_rope_pad_72_to_128_bf16(v_raw, blk.attn_qkv_bias[2 * hid : 3 * hid].contiguous(), cos, sin, v_pad, False)
+            vit_rope_pad_to_128_bf16(v_raw, blk.attn_qkv_bias[2 * hid : 3 * hid].contiguous(), cos, sin, v_pad, D, False)
             del v_raw
             attn_pad = torch.empty((N, H, self.padded_head_dim), dtype=torch.bfloat16, device=self.device)
             self.fa2_ragged(q_pad, k_pad, v_pad, metadata.cu_seqlens, attn_pad, already_planned=True)
