@@ -38,6 +38,9 @@ def q8_128_moe_bytes(num_rows: int, K: int) -> int:
 
 
 DEFAULT_PREFILL_V35_FLAGS = 3  # bit0=MaxShared, bit1=V3_Adapt_16_32 (bit-exact real-silicon winner on Base_P1)
+SCALE_MODE_FP16 = 0
+SCALE_MODE_U8_AFFINE = 1
+SCALE_MODE_U4_AFFINE = 2
 
 
 def moe_max_tiles(M: int, K_top: int, num_experts: int, bm: int) -> int:
@@ -301,6 +304,136 @@ def op_repack_b4_w2_into(
     _ptq1_moe_ext().repack_b4_w2_into(w2_bank, dst_q26, dst_scales, layout_mode)
 
 
+def extract_ptq1_0_scales(bank: torch.Tensor) -> torch.Tensor:
+    """View the FP16 scale header (bytes 26..27 of each 28-byte block_ptq1_0) without copying."""
+    if bank.dtype != torch.uint8 or bank.ndim < 2 or int(bank.shape[-1]) % 28 != 0:
+        raise ValueError(f"Expected uint8 block_ptq1_0 tensor with trailing dim % 28 == 0, got {bank.dtype} {tuple(bank.shape)}")
+    blocks = bank.reshape(*bank.shape[:-1], int(bank.shape[-1]) // 28, 28)
+    return blocks[..., 26:28].contiguous().view(torch.float16).squeeze(-1)
+
+
+def quantize_pack_b4b10_scales(
+    raw_scales: torch.Tensor,
+    scale_mode: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize per-expert PTQ1_0 group scales into packed b4b_10_u8s (int16) or b4b_10_u4s (uint8) + [E, 2] affine headers."""
+    mode = int(scale_mode)
+    if mode not in (SCALE_MODE_U8_AFFINE, SCALE_MODE_U4_AFFINE):
+        raise ValueError(f"Unsupported scale_mode={scale_mode!r}; expected {SCALE_MODE_U8_AFFINE} or {SCALE_MODE_U4_AFFINE}")
+    if raw_scales.ndim < 2:
+        raise ValueError(f"raw_scales must have shape [E, ...], got {tuple(raw_scales.shape)}")
+    if not torch.isfinite(raw_scales).all():
+        raise ValueError("MoE block_ptq1_0 scales must be finite")
+
+    num_experts = int(raw_scales.shape[0])
+    flat_f32 = raw_scales.to(torch.float32).reshape(num_experts, -1)
+    if int(flat_f32.shape[1]) == 0 or int(flat_f32.shape[1]) % 2 != 0:
+        raise ValueError(f"Per-expert group count must be positive and even, got {int(flat_f32.shape[1])}")
+
+    s_min = flat_f32.amin(dim=1)
+    s_max = flat_f32.amax(dim=1)
+    device = raw_scales.device
+
+    if mode == SCALE_MODE_U8_AFFINE:
+        step = torch.where(s_max > s_min, (s_max - s_min) * (1.0 / 255.0), torch.zeros_like(s_min))
+        inv = torch.where(step > 0.0, 1.0 / step.clamp_min(1e-30), torch.zeros_like(step))
+        q = torch.round((flat_f32 - s_min[:, None]) * inv[:, None]).clamp(0.0, 255.0).to(torch.int32)
+        packed = (q[:, 0::2] | (q[:, 1::2] << 8)).to(torch.int16)
+        affine = torch.stack((s_min, step), dim=1).contiguous()
+        return packed.to(device=device), affine.to(device=device)
+
+    s64 = flat_f32.to(torch.float64)
+    gmin64 = s_min.to(torch.float64)
+    gmax64 = s_max.to(torch.float64)
+    gmean64 = s64.mean(dim=1)
+    lo_cap = torch.where(gmin64 >= 0.0, gmin64 * 1.15, gmin64 * 0.85)
+    hi_floor = torch.where(gmax64 >= 0.0, gmax64 * 0.85, gmax64 * 1.15)
+    span = gmax64 - gmin64
+    non_const = s_max > s_min
+
+    best_err = torch.full((num_experts,), float("inf"), dtype=torch.float64, device=flat_f32.device)
+    best_base = s_min.clone()
+    best_step = torch.where(non_const, (s_max - s_min) * (1.0 / 15.0), torch.zeros_like(s_min))
+
+    for a_lo, a_hi in (
+        (0.00, 1.00),
+        (0.02, 0.96),
+        (0.05, 0.92),
+        (0.08, 0.88),
+        (0.10, 0.85),
+        (0.00, 0.90),
+        (0.00, 0.85),
+    ):
+        cur_base = torch.minimum(gmin64 + a_lo * span, lo_cap).to(torch.float32)
+        hi0 = torch.maximum(gmin64 + a_hi * span, hi_floor)
+        cur_step = (torch.clamp(hi0 - cur_base.to(torch.float64), min=0.0) * (1.0 / 15.0)).to(torch.float32)
+        cur_step = torch.where(non_const, cur_step, torch.zeros_like(cur_step))
+        for _ in range(8):
+            inv = torch.where(cur_step > 0.0, 1.0 / cur_step.clamp_min(1e-30), torch.zeros_like(cur_step))
+            q = torch.round((flat_f32 - cur_base[:, None]) * inv[:, None]).clamp(0.0, 15.0)
+            sh = (q * cur_step[:, None] + cur_base[:, None]).to(torch.float64)
+            err = ((sh - s64) ** 2).sum(dim=1)
+            improved = non_const & (err < best_err)
+            best_err = torch.where(improved, err, best_err)
+            best_base = torch.where(improved, cur_base, best_base)
+            best_step = torch.where(improved, cur_step, best_step)
+            q64 = q.to(torch.float64)
+            qm = q64.mean(dim=1)
+            vq = (q64 * q64).mean(dim=1) - qm * qm
+            cqs = (q64 * (s64 - gmean64[:, None])).mean(dim=1)
+            nst = torch.where(vq > 1e-12, torch.clamp(cqs / vq.clamp_min(1e-30), min=0.0), torch.zeros_like(vq))
+            nb = torch.minimum(torch.maximum(gmean64 - nst * qm, gmin64), lo_cap)
+            nhi = torch.maximum(nb + 15.0 * nst, hi_floor)
+            cur_base = torch.where(non_const, nb.to(torch.float32), s_min)
+            cur_step = torch.where(
+                non_const,
+                (torch.clamp(nhi - nb, min=0.0) * (1.0 / 15.0)).to(torch.float32),
+                torch.zeros_like(s_min),
+            )
+
+    inv_b = torch.where(best_step > 0.0, 1.0 / best_step.clamp_min(1e-30), torch.zeros_like(best_step))
+    q_u4 = torch.round((flat_f32 - best_base[:, None]) * inv_b[:, None]).clamp(0.0, 15.0).to(torch.uint8)
+    packed_u8 = (q_u4[:, 0::2] | (q_u4[:, 1::2] << 4)).contiguous()
+    affine = torch.stack((best_base, best_step), dim=1).contiguous()
+    return packed_u8.to(device=device), affine.to(device=device)
+
+
+@torch.library.custom_op(
+    "bonsai::repack_b4_w13_quant_scales_into",
+    mutates_args=("dst_q26", "dst_scales", "dst_affine"),
+)
+def op_repack_b4_w13_quant_scales_into(
+    w13_bank: torch.Tensor,
+    dst_q26: torch.Tensor,
+    dst_scales: torch.Tensor,
+    dst_affine: torch.Tensor,
+    scale_mode: int,
+) -> None:
+    if not torch.isfinite(extract_ptq1_0_scales(w13_bank)).all():
+        raise ValueError("MoE w13 block_ptq1_0 scales must be finite")
+    _ptq1_moe_ext().repack_b4_w13_quant_scales_into(
+        w13_bank, dst_q26, dst_scales, dst_affine, int(scale_mode)
+    )
+
+
+@torch.library.custom_op(
+    "bonsai::repack_b4_w2_quant_scales_into",
+    mutates_args=("dst_q26", "dst_scales", "dst_affine"),
+)
+def op_repack_b4_w2_quant_scales_into(
+    w2_bank: torch.Tensor,
+    dst_q26: torch.Tensor,
+    dst_scales: torch.Tensor,
+    dst_affine: torch.Tensor,
+    scale_mode: int,
+) -> None:
+    if not torch.isfinite(extract_ptq1_0_scales(w2_bank)).all():
+        raise ValueError("MoE w2 block_ptq1_0 scales must be finite")
+    _ptq1_moe_ext().repack_b4_w2_quant_scales_into(
+        w2_bank, dst_q26, dst_scales, dst_affine, int(scale_mode)
+    )
+
+
 @torch.library.custom_op(
     "bonsai::moe_ptq1_0_b4b10_decode_bf16",
     mutates_args=(
@@ -332,13 +465,25 @@ def op_moe_ptq1_0_b4b10_decode_bf16(
     down_slot: torch.Tensor,
     out: torch.Tensor,
     skip_quant_in: bool = False,
+    w13_scale_affine: torch.Tensor | None = None,
+    w2_scale_affine: torch.Tensor | None = None,
+    scale_mode: int = SCALE_MODE_FP16,
 ) -> None:
-    _ptq1_moe_ext().moe_ptq1_0_b4b10_decode_bf16(
-        x, w13_q26, w13_scales, w2_q26, w2_scales, topk_ids, topk_weights,
-        signs_in, signs_down, use_fwht128, gate_softcap, up_softcap, m2_imad,
-        sorted_slot_ids, tile_expert, tile_start, tile_len,
-        q8_in, inter_bf16, q8_inter, down_slot, out, skip_quant_in,
-    )
+    if int(scale_mode) == SCALE_MODE_FP16:
+        _ptq1_moe_ext().moe_ptq1_0_b4b10_decode_bf16(
+            x, w13_q26, w13_scales, w2_q26, w2_scales, topk_ids, topk_weights,
+            signs_in, signs_down, use_fwht128, gate_softcap, up_softcap, m2_imad,
+            sorted_slot_ids, tile_expert, tile_start, tile_len,
+            q8_in, inter_bf16, q8_inter, down_slot, out, skip_quant_in,
+        )
+    else:
+        _ptq1_moe_ext().moe_ptq1_0_b4b10_decode_bf16(
+            x, w13_q26, w13_scales, w2_q26, w2_scales, topk_ids, topk_weights,
+            signs_in, signs_down, use_fwht128, gate_softcap, up_softcap, m2_imad,
+            sorted_slot_ids, tile_expert, tile_start, tile_len,
+            q8_in, inter_bf16, q8_inter, down_slot, out, skip_quant_in,
+            w13_scale_affine, w2_scale_affine, int(scale_mode),
+        )
 
 
 @torch.library.custom_op(
@@ -381,15 +526,29 @@ def op_moe_ptq1_0_b4b10_prefill_v35_bf16(
     t64_expert: torch.Tensor | None = None,
     t64_start: torch.Tensor | None = None,
     t64_len: torch.Tensor | None = None,
+    w13_scale_affine: torch.Tensor | None = None,
+    w2_scale_affine: torch.Tensor | None = None,
+    scale_mode: int = SCALE_MODE_FP16,
 ) -> None:
-    _ptq1_moe_ext().moe_ptq1_0_b4b10_prefill_v35_bf16(
-        x, w13_q26, w13_scales, w2_q26, w2_scales, topk_ids, topk_weights,
-        signs_in, signs_down, use_fwht128, gate_softcap, up_softcap,
-        sorted_slot_ids, t16_expert, t16_start, t16_len,
-        t32_expert, t32_start, t32_len,
-        q8_in, inter_sorted, q8_inter, down_slot, out, skip_quant_in, d_active_m,
-        t64_expert, t64_start, t64_len,
-    )
+    if int(scale_mode) == SCALE_MODE_FP16:
+        _ptq1_moe_ext().moe_ptq1_0_b4b10_prefill_v35_bf16(
+            x, w13_q26, w13_scales, w2_q26, w2_scales, topk_ids, topk_weights,
+            signs_in, signs_down, use_fwht128, gate_softcap, up_softcap,
+            sorted_slot_ids, t16_expert, t16_start, t16_len,
+            t32_expert, t32_start, t32_len,
+            q8_in, inter_sorted, q8_inter, down_slot, out, skip_quant_in, d_active_m,
+            t64_expert, t64_start, t64_len,
+        )
+    else:
+        _ptq1_moe_ext().moe_ptq1_0_b4b10_prefill_v35_bf16(
+            x, w13_q26, w13_scales, w2_q26, w2_scales, topk_ids, topk_weights,
+            signs_in, signs_down, use_fwht128, gate_softcap, up_softcap,
+            sorted_slot_ids, t16_expert, t16_start, t16_len,
+            t32_expert, t32_start, t32_len,
+            q8_in, inter_sorted, q8_inter, down_slot, out, skip_quant_in, d_active_m,
+            t64_expert, t64_start, t64_len,
+            w13_scale_affine, w2_scale_affine, int(scale_mode),
+        )
 
 class PTQ1MoE:
     """CUDA-graph-safe SM87 native packed PTQ1_0 Top-K MoE layer.
@@ -418,6 +577,8 @@ class PTQ1MoE:
         w13_scales: torch.Tensor | None = None,
         w2_q26: torch.Tensor | None = None,
         w2_scales: torch.Tensor | None = None,
+        w13_scale_affine: torch.Tensor | None = None,
+        w2_scale_affine: torch.Tensor | None = None,
         moe_b4_m2_imad: int = 100,
     ):
         self.w13_bank = w13_bank
@@ -426,15 +587,32 @@ class PTQ1MoE:
         self.w13_scales = w13_scales
         self.w2_q26 = w2_q26
         self.w2_scales = w2_scales
+        self.w13_scale_affine = w13_scale_affine
+        self.w2_scale_affine = w2_scale_affine
         self.moe_b4_m2_imad = int(moe_b4_m2_imad)
         if w13_q26 is not None:
             if w13_scales is None or w2_q26 is None or w2_scales is None:
                 raise ValueError("B4b_10 MoE requires w13_q26, w13_scales, w2_q26, and w2_scales")
             self.num_experts = int(w13_q26.shape[0])
+            if (w13_scale_affine is None) != (w2_scale_affine is None):
+                raise ValueError("w13_scale_affine and w2_scale_affine must both be set or both be None")
+            if w13_scale_affine is None:
+                self.scale_mode = SCALE_MODE_FP16
+            else:
+                elem_b = int(w13_scales.element_size())
+                if elem_b != int(w2_scales.element_size()):
+                    raise ValueError("w13_scales and w2_scales must have matching element size")
+                if elem_b == 2:
+                    self.scale_mode = SCALE_MODE_U8_AFFINE
+                elif elem_b == 1:
+                    self.scale_mode = SCALE_MODE_U4_AFFINE
+                else:
+                    raise ValueError(f"Unsupported quantized scale element size {elem_b}; expected 2 (u8s) or 1 (u4s)")
         else:
             if w13_bank is None or w2_bank is None:
                 raise ValueError("Legacy MoE requires w13_bank and w2_bank")
             self.num_experts = int(w13_bank.shape[0])
+            self.scale_mode = SCALE_MODE_FP16
         self.hidden_size = int(hidden_size)
         self.intermediate_size = int(intermediate_size)
         self.use_fwht128 = bool(use_fwht128)
@@ -500,6 +678,9 @@ class PTQ1MoE:
                     self.gate_softcap, self.up_softcap, self.moe_b4_m2_imad,
                     sorted_slot_ids, tile_expert, tile_start, tile_len,
                     q8_in, inter_bf16, q8_inter, down_slot, out, skip_q,
+                    w13_scale_affine=self.w13_scale_affine,
+                    w2_scale_affine=self.w2_scale_affine,
+                    scale_mode=self.scale_mode,
                 )
                 return out
             if M >= 128:
@@ -541,6 +722,9 @@ class PTQ1MoE:
                 t32_expert, t32_start, t32_len,
                 q8_in_tc, inter_sorted, q8_inter_tc, down_slot, out, skip_q, d_active_m,
                 t64_expert, t64_start, t64_len,
+                w13_scale_affine=self.w13_scale_affine,
+                w2_scale_affine=self.w2_scale_affine,
+                scale_mode=self.scale_mode,
             )
             return down_slot if want_fp32_out else out
 

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU contract tests and SM87 CUDA parity tests for Inkling-2-Mini K4V4 KV cache mode."""
+"""CPU contract tests and SM87 CUDA parity tests for Inkling-2-Mini K4V4 KV and affine MoE scales."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import argparse
 from types import SimpleNamespace
 
 from google.protobuf.json_format import ParseDict
+import numpy as np
 import pytest
 import torch
 
@@ -17,7 +18,18 @@ from ignition.parameters import ParameterContext
 from ignition.planning import Gpu, fit as plan_fit
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as wire
+from ignition.preparation.rebuild_manifest import declare_weights, declared_views
 
+from hyperflare_jetson_recipes.components.disk_embed import q4_0_embed_row_bytes
+from hyperflare_jetson_recipes.components.ptq1_0_moe import (
+    PTQ1MoE,
+    SCALE_MODE_FP16,
+    SCALE_MODE_U4_AFFINE,
+    SCALE_MODE_U8_AFFINE,
+    op_repack_b4_w13_quant_scales_into,
+    op_repack_b4_w2_quant_scales_into,
+    quantize_pack_b4b10_scales,
+)
 from hyperflare_jetson_recipes.recipes.inkling2_mini import contract as inkling2_contract
 from hyperflare_jetson_recipes.recipes.inkling2_mini.config import (
     DraftConfig,
@@ -35,6 +47,13 @@ from hyperflare_jetson_recipes.recipes.inkling2_mini.pool import (
     trunk_kv_layer_bytes,
 )
 from hyperflare_jetson_recipes.recipes.inkling2_mini.recipe import RECIPE
+from hyperflare_jetson_recipes.recipes.inkling2_mini.weights import (
+    GateControllerWeights,
+    Inkling2MiniLayerWeights,
+    Inkling2MiniWeights,
+    LayerControllers,
+    Q4Weight,
+)
 
 
 def _make_cfg(*, with_draft: bool = True) -> Inkling2MiniConfig:
@@ -301,6 +320,11 @@ def test_parameters_adjust_rank_costs_weights_bytes_and_orin_planner():
     with pytest.raises(UsageError, match="--kv-mode"):
         _resolve_cli(["--kv-mode", "k8v8"])
 
+    for valid_moe in ("b0", "b4b_10", "b4b_10_u8s", "b4b_10_u4s"):
+        assert _resolve_cli(["--moe-weight-layout", valid_moe]).moe_weight_layout == valid_moe
+    with pytest.raises(UsageError, match="--moe-weight-layout"):
+        _resolve_cli(["--moe-weight-layout", "b4b_10_u2s"])
+
     # Exact byte match between adjust_rank_costs and continuation_layout / page_bytes across all modes.
     for kv_mode in ("k4v8", "k4v4"):
         for chunk in (128, 512, 2048, 4096):
@@ -331,7 +355,27 @@ def test_parameters_adjust_rank_costs_weights_bytes_and_orin_planner():
                     assert adj.image_state_row_bytes == exp_layout.row_bytes
                     assert adj.page_bytes == exp_page
 
-    # Verify Ignition 8 GB Orin Nano memory planner produces strictly increasing KV pages under --kv-mode k4v4.
+    # Exact adjust_weights_bytes accounting (including +49,152 B float2[128] affine headers across 24 layers).
+    base_w = RECIPE.checkpoints[0].device_bytes
+    for layout_name, expected_sub in (
+        ("b4b_10", 0),
+        ("b4b_10_u8s", 191_102_976 - 49_152),
+        ("b4b_10_u4s", 286_654_464 - 49_152),
+    ):
+        res = _resolve_cli(["--moe-weight-layout", layout_name])
+        ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=res, defaults=RECIPE.parameters)
+        assert res.adjust_weights_bytes(base_w, ctx) == base_w - expected_sub
+
+    # Combined --offload-embed-disk + --moe-weight-layout b4b_10_u4s stacks additively.
+    qs_b, sc_b = q4_0_embed_row_bytes(2304)
+    embed_sub = 200_058 * (qs_b + sc_b)
+    res_combo = _resolve_cli(["--offload-embed-disk", "--moe-weight-layout", "b4b_10_u4s"])
+    ctx_combo = ParameterContext(
+        recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=res_combo, defaults=RECIPE.parameters
+    )
+    assert res_combo.adjust_weights_bytes(base_w, ctx_combo) == base_w - embed_sub - (286_654_464 - 49_152)
+
+    # Verify Ignition 8 GB Orin Nano memory planner produces strictly increasing KV pages across v42 -> v43 levers.
     ckpt = RECIPE.checkpoints[0]
     orin_8gb = (
         Gpu(
@@ -351,7 +395,209 @@ def test_parameters_adjust_rank_costs_weights_bytes_and_orin_planner():
     p_k4v4 = plan_fit(
         RECIPE, ckpt, orin_8gb, parameters=_resolve_cli([*base_flags, "--kv-mode", "k4v4", "--moe-weight-layout", "b4b_10"])
     )
-    assert p_v42.pages < p_k4v4.pages
+    p_u8s = plan_fit(
+        RECIPE, ckpt, orin_8gb, parameters=_resolve_cli([*base_flags, "--kv-mode", "k4v4", "--moe-weight-layout", "b4b_10_u8s"])
+    )
+    p_u4s = plan_fit(
+        RECIPE, ckpt, orin_8gb, parameters=_resolve_cli([*base_flags, "--kv-mode", "k4v4", "--moe-weight-layout", "b4b_10_u4s"])
+    )
+    assert p_v42.pages < p_k4v4.pages < p_u8s.pages < p_u4s.pages
+
+
+def test_moe_scale_quantization_reference_math_and_weight_containers():
+    # Simulate realistic 128-expert Inkling-2-Mini scale bank [E=128, G=2048] matching Step 1 audit quantiles + 0.0827 outlier tail.
+    num_e = 128
+    rng = np.random.default_rng(20261224)
+    s_bulk = rng.normal(loc=0.0251, scale=0.0022, size=(num_e, 2048)).clip(0.0185, 0.0360)
+    s_bulk[0, 0] = 0.0827
+    s_bulk[3, 17] = 0.0784
+    s_fp16 = s_bulk.astype(np.float16)
+    s_f32 = s_fp16.astype(np.float32)
+
+    # 1) u8s exact [min, max] affine quantization + 2-byte int16 packing (low byte = d0, high byte = d1).
+    s_min = s_f32.min(axis=1, keepdims=True)
+    s_max = s_f32.max(axis=1, keepdims=True)
+    u8_step = ((s_max - s_min) / 255.0).astype(np.float32)
+    q_u8 = np.clip(np.rint((s_f32 - s_min) / np.maximum(u8_step, 1e-30)), 0, 255).astype(np.uint16)
+    packed_i16 = (q_u8[:, 0::2] | (q_u8[:, 1::2] << 8)).view(np.int16)
+    unpacked_lo = (packed_i16.view(np.uint16) & 0xFF).astype(np.float32)
+    unpacked_hi = (packed_i16.view(np.uint16) >> 8).astype(np.float32)
+    s_hat_u8 = np.empty_like(s_f32)
+    s_hat_u8[:, 0::2] = unpacked_lo * u8_step + s_min
+    s_hat_u8[:, 1::2] = unpacked_hi * u8_step + s_min
+    u8_rel_rms = float(np.sqrt(np.mean(((s_hat_u8 - s_f32) / s_f32) ** 2)))
+    assert u8_rel_rms < 0.0010
+
+    # 2) u4s outlier-guarded (15%) L2-OLS vs raw min..max + 1-byte uint8 nibble packing.
+    u4_mm_step = ((s_max - s_min) / 15.0).astype(np.float32)
+    q_mm = np.clip(np.rint((s_f32 - s_min) / np.maximum(u4_mm_step, 1e-30)), 0, 15).astype(np.float32)
+    sh_mm = q_mm * u4_mm_step + s_min
+    mm_l2 = float(np.sum((sh_mm.astype(np.float64) - s_f32.astype(np.float64)) ** 2))
+    mm_rel_rms = float(np.sqrt(np.mean(((sh_mm - s_f32) / s_f32) ** 2)))
+
+    s64 = s_f32.astype(np.float64)
+    lo_cap = s64.min(axis=1) * 1.15
+    hi_floor = s64.max(axis=1) * 0.85
+    s_mean = s64.mean(axis=1)
+    best_err = np.full(num_e, np.inf, dtype=np.float64)
+    best_b = s_min[:, 0].copy()
+    best_st = u4_mm_step[:, 0].copy()
+    for a_lo, a_hi in ((0.0, 1.0), (0.02, 0.96), (0.05, 0.92), (0.08, 0.88), (0.10, 0.85), (0.0, 0.90), (0.0, 0.85)):
+        base = np.minimum(s64.min(axis=1) + a_lo * (s64.max(axis=1) - s64.min(axis=1)), lo_cap)
+        hi = np.maximum(s64.min(axis=1) + a_hi * (s64.max(axis=1) - s64.min(axis=1)), hi_floor)
+        step = np.maximum((hi - base) / 15.0, 0.0)
+        for _ in range(8):
+            b32, st32 = base.astype(np.float32)[:, None], step.astype(np.float32)[:, None]
+            q = np.clip(np.rint((s_f32 - b32) / np.maximum(st32, 1e-30)), 0.0, 15.0).astype(np.float32)
+            sh = (q * st32 + b32).astype(np.float64)
+            err = np.sum((sh - s64) ** 2, axis=1)
+            imp = err < best_err
+            best_err[imp] = err[imp]
+            best_b[imp] = base[imp].astype(np.float32)
+            best_st[imp] = step[imp].astype(np.float32)
+            q64 = q.astype(np.float64)
+            qm = q64.mean(axis=1)
+            dq = q64 - qm[:, None]
+            vq = (dq * dq).mean(axis=1)
+            cqs = (dq * (s64 - s_mean[:, None])).mean(axis=1)
+            nst = np.where(vq > 1e-12, np.maximum(cqs / np.maximum(vq, 1e-30), 0.0), 0.0)
+            nb = np.clip(s_mean - nst * qm, s64.min(axis=1), lo_cap)
+            nhi = np.maximum(nb + 15.0 * nst, hi_floor)
+            base, step = nb, np.maximum((nhi - nb) / 15.0, 0.0)
+
+    q_u4 = np.clip(np.rint((s_f32 - best_b[:, None]) / np.maximum(best_st[:, None], 1e-30)), 0, 15).astype(np.uint8)
+    packed_u8 = q_u4[:, 0::2] | (q_u4[:, 1::2] << 4)
+    s_hat_u4 = np.empty_like(s_f32)
+    s_hat_u4[:, 0::2] = (packed_u8 & 0xF).astype(np.float32) * best_st[:, None] + best_b[:, None]
+    s_hat_u4[:, 1::2] = (packed_u8 >> 4).astype(np.float32) * best_st[:, None] + best_b[:, None]
+    opt_l2 = float(np.sum((s_hat_u4.astype(np.float64) - s64) ** 2))
+    opt_rel_rms = float(np.sqrt(np.mean(((s_hat_u4 - s_f32) / s_f32) ** 2)))
+    opt_max_rel = float(np.max(np.abs(s_hat_u4 - s_f32) / s_f32))
+    assert opt_l2 < mm_l2
+    assert opt_rel_rms < 0.85 * mm_rel_rms
+    assert opt_rel_rms < 0.0108
+    assert opt_max_rel <= 0.1501
+
+    # 3) PTQ1MoE scale_mode auto-detection & validation on CPU tensors.
+    q26_13 = torch.zeros((4, 2, 2, 1664), dtype=torch.uint8)
+    q26_2 = torch.zeros((4, 2, 2, 1664), dtype=torch.uint8)
+    aff = torch.zeros((4, 2), dtype=torch.float32)
+    assert PTQ1MoE(
+        hidden_size=256, intermediate_size=256,
+        w13_q26=q26_13, w13_scales=torch.zeros((4, 2, 2, 32), dtype=torch.int32),
+        w2_q26=q26_2, w2_scales=torch.zeros((4, 2, 2, 32), dtype=torch.int32),
+    ).scale_mode == SCALE_MODE_FP16
+    assert PTQ1MoE(
+        hidden_size=256, intermediate_size=256,
+        w13_q26=q26_13, w13_scales=torch.zeros((4, 2, 2, 32), dtype=torch.int16),
+        w2_q26=q26_2, w2_scales=torch.zeros((4, 2, 2, 32), dtype=torch.int16),
+        w13_scale_affine=aff, w2_scale_affine=aff,
+    ).scale_mode == SCALE_MODE_U8_AFFINE
+    assert PTQ1MoE(
+        hidden_size=256, intermediate_size=256,
+        w13_q26=q26_13, w13_scales=torch.zeros((4, 2, 2, 32), dtype=torch.uint8),
+        w2_q26=q26_2, w2_scales=torch.zeros((4, 2, 2, 32), dtype=torch.uint8),
+        w13_scale_affine=aff, w2_scale_affine=aff,
+    ).scale_mode == SCALE_MODE_U4_AFFINE
+    with pytest.raises(ValueError, match="both be set or both be None"):
+        PTQ1MoE(
+            hidden_size=256, intermediate_size=256,
+            w13_q26=q26_13, w13_scales=torch.zeros((4, 2, 2, 32), dtype=torch.int16),
+            w2_q26=q26_2, w2_scales=torch.zeros((4, 2, 2, 32), dtype=torch.int16),
+            w13_scale_affine=aff, w2_scale_affine=None,
+        )
+
+    # 4) Verify Inkling2MiniLayerWeights @weight_container & allocated_bytes include w13/w2_scale_affine.
+    cfg = _make_cfg(with_draft=False)
+    q4_stub = Q4Weight("stub", torch.zeros((4,), dtype=torch.int32), torch.zeros((1,), dtype=torch.float16), 32, 32)
+    z = torch.zeros((4,), dtype=torch.float32)
+    zb = torch.zeros((4, 4), dtype=torch.bfloat16)
+    g_stub = GateControllerWeights(zb, zb)
+    lw = Inkling2MiniLayerWeights(
+        index=0, is_local=True, attn_query=None, mlp_query=z, input_norms=(z,), mlp_norm=z,
+        wq_gate=q4_stub, wk_dv=q4_stub, wv_dv=q4_stub, wo_ud=q4_stub,
+        wr_sink=zb, q_l2_clip=z, rel_l2_clip=z, rpb_rows=zb,
+        k_sconv_static=z, v_sconv_static=z, k_sconv_proj=None, v_sconv_proj=None,
+        attn_sconv=z, mlp_sconv=z, router_w=zb, router_bias=z,
+        fwht128_signs_in=z, fwht128_signs_down=z,
+        controllers=LayerControllers(g_stub, g_stub, g_stub, g_stub),
+        w13_q26=q26_13, w13_scales=torch.zeros((4, 2, 2, 32), dtype=torch.uint8),
+        w2_q26=q26_2, w2_scales=torch.zeros((4, 2, 2, 32), dtype=torch.uint8),
+        w13_scale_affine=aff, w2_scale_affine=aff,
+    )
+    mw = Inkling2MiniWeights(
+        config=cfg, embed=q4_stub, unembed=q4_stub, embed_norm=z, final_norm=z,
+        output_query=z, cross_pass_queries_t=z, layers=(lw,),
+    )
+    declared = declare_weights(
+        mw,
+        components=("embed", "unembed", "embed_norm", "final_norm", "output_query", "cross_pass_queries_t"),
+        layers=("layers",),
+    )
+    declared_names = {name for name, *_ in declared_views(declared)}
+    assert "weights.layers[0].w13_scale_affine" in declared_names
+    assert "weights.layers[0].w2_scale_affine" in declared_names
+    mw_no_aff = Inkling2MiniWeights(
+        config=cfg, embed=q4_stub, unembed=q4_stub, embed_norm=z, final_norm=z,
+        output_query=z, cross_pass_queries_t=z,
+        layers=(
+            Inkling2MiniLayerWeights(
+                **{**lw.__dict__, "w13_scale_affine": None, "w2_scale_affine": None}
+            ),
+        ),
+    )
+    assert mw.allocated_bytes - mw_no_aff.allocated_bytes == 2 * aff.nbytes
+
+
+def test_quantize_pack_b4b10_scales_rejects_non_finite_scales():
+    valid = torch.linspace(0.015, 0.065, 128, dtype=torch.float16).reshape(4, 32)
+    p_u8, aff_u8 = quantize_pack_b4b10_scales(valid, SCALE_MODE_U8_AFFINE)
+    p_u4, aff_u4 = quantize_pack_b4b10_scales(valid, SCALE_MODE_U4_AFFINE)
+    assert p_u8.dtype == torch.int16 and p_u8.shape == (4, 16)
+    assert p_u4.dtype == torch.uint8 and p_u4.shape == (4, 16)
+    assert aff_u8.shape == (4, 2) and torch.isfinite(aff_u8).all()
+    assert aff_u4.shape == (4, 2) and torch.isfinite(aff_u4).all()
+
+    # Constant / zero scale banks produce finite zero step without division by zero.
+    _, aff_zero = quantize_pack_b4b10_scales(torch.zeros((2, 16), dtype=torch.float16), SCALE_MODE_U4_AFFINE)
+    assert torch.equal(aff_zero, torch.zeros((2, 2), dtype=torch.float32))
+
+    # Non-finite (+inf, -inf, nan) raw_scales must raise ValueError across both modes.
+    for bad_val in (float("inf"), float("-inf"), float("nan")):
+        for mode in (SCALE_MODE_U8_AFFINE, SCALE_MODE_U4_AFFINE):
+            bad = valid.clone()
+            bad[2, 7] = torch.tensor(bad_val, dtype=torch.float16)
+            with pytest.raises(ValueError, match="finite"):
+                quantize_pack_b4b10_scales(bad, mode)
+
+    # Corrupted block_ptq1_0 byte banks (FP16 scale at bytes 26..27) must fail closed before launching CUDA repack.
+    bad_bank = torch.zeros((2, 32, 2 * 28), dtype=torch.uint8)
+    nan_bytes = torch.tensor([float("nan")], dtype=torch.float16).view(torch.uint8)
+    bad_bank[1, 3, 26:28] = nan_bytes
+    with pytest.raises(ValueError, match="finite"):
+        op_repack_b4_w13_quant_scales_into(
+            bad_bank,
+            torch.zeros((2, 1, 1, 1664), dtype=torch.uint8),
+            torch.zeros((2, 1, 1, 32), dtype=torch.uint8),
+            torch.zeros((2, 2), dtype=torch.float32),
+            SCALE_MODE_U4_AFFINE,
+        )
+    with pytest.raises(ValueError, match="finite"):
+        op_repack_b4_w2_quant_scales_into(
+            bad_bank,
+            torch.zeros((2, 1, 1, 1664), dtype=torch.uint8),
+            torch.zeros((2, 1, 1, 32), dtype=torch.int16),
+            torch.zeros((2, 2), dtype=torch.float32),
+            SCALE_MODE_U8_AFFINE,
+        )
+
+    # Verify CLI --help MiB rounding matches adjust_weights_bytes after 48 KiB affine header deduction.
+    params = RECIPE.parameters
+    ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=params, defaults=params)
+    parser = argparse.ArgumentParser(add_help=True)
+    params.add_arguments(parser, ctx, include_multi_host=False)
+    help_text = parser.format_help()
+    assert "[-182.20 MiB]" in help_text and "[-273.33 MiB]" in help_text
 
 
 def _dequant_k4_group16_fp32(q4: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
@@ -692,3 +938,176 @@ def test_sm87_cuda_k4v4_write_prefill_and_verify_parity():
                 assert float(exact_v_err.item()) < 0.005, (
                     f"exact dequant verify tq={tq} L={L} ring={is_ring} rel_l2={exact_v_err.item():.5f}"
                 )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for SM87 quantized MoE scale parity test")
+def test_sm87_cuda_ptq1_0_moe_b4b10_u8s_and_u4s_parity():
+    from hyperflare_jetson_recipes.components.ptq1_0_moe import (
+        op_repack_b4_w13_into,
+        op_repack_b4_w13_quant_scales_into,
+        op_repack_b4_w2_into,
+        op_repack_b4_w2_quant_scales_into,
+        pack_ptq1_0_from_trits,
+    )
+
+    torch.manual_seed(4321)
+    device = torch.device("cuda")
+    E, H, inter_dim, K_top = 16, 2304, 1152, 8
+    bpr_H, bpr_I = H // 128, inter_dim // 128
+
+    # Construct realistic PTQ1_0 expert banks with Inkling-like positive scale distribution [0.015..0.065].
+    trits_13 = torch.randint(-1, 2, (E, 2 * inter_dim, H), device=device, dtype=torch.int8)
+    sc_13 = (0.025 + 0.004 * torch.randn((E, 2 * inter_dim, bpr_H), device=device)).clamp(0.014, 0.065).to(torch.float16)
+    sc_13[0, 0, 0] = torch.tensor(0.082, dtype=torch.float16, device=device)
+    w13_bank = pack_ptq1_0_from_trits(trits_13, sc_13)
+
+    trits_2 = torch.randint(-1, 2, (E, H, inter_dim), device=device, dtype=torch.int8)
+    sc_2 = (0.035 + 0.005 * torch.randn((E, H, bpr_I), device=device)).clamp(0.018, 0.072).to(torch.float16)
+    w2_bank = pack_ptq1_0_from_trits(trits_2, sc_2)
+    del trits_13, trits_2, sc_13, sc_2
+
+    signs_in = torch.where(torch.randint(0, 2, (H,), device=device) == 0, -1.0, 1.0).to(torch.float32)
+    signs_dn = torch.where(torch.randint(0, 2, (inter_dim,), device=device) == 0, -1.0, 1.0).to(torch.float32)
+
+    # Repack FP16 baseline (b4b_10), UINT8 affine (b4b_10_u8s), and UINT4 affine (b4b_10_u4s).
+    w13_q26_ref = torch.empty((E, inter_dim // 16, bpr_H // 2, 1664), device=device, dtype=torch.uint8)
+    w13_sc_ref = torch.empty((E, inter_dim // 16, bpr_H // 2, 32), device=device, dtype=torch.int32)
+    op_repack_b4_w13_into(w13_bank, w13_q26_ref, w13_sc_ref, 1)
+
+    w2_q26_ref = torch.empty((E, H // 64, bpr_I, 1664), device=device, dtype=torch.uint8)
+    w2_sc_ref = torch.empty((E, H // 64, bpr_I, 32), device=device, dtype=torch.int32)
+    op_repack_b4_w2_into(w2_bank, w2_q26_ref, w2_sc_ref, 1)
+
+    w13_q26_u8 = torch.empty_like(w13_q26_ref)
+    w13_sc_u8 = torch.empty((E, inter_dim // 16, bpr_H // 2, 32), device=device, dtype=torch.int16)
+    w13_aff_u8 = torch.empty((E, 2), device=device, dtype=torch.float32)
+    op_repack_b4_w13_quant_scales_into(w13_bank, w13_q26_u8, w13_sc_u8, w13_aff_u8, SCALE_MODE_U8_AFFINE)
+
+    w2_q26_u8 = torch.empty_like(w2_q26_ref)
+    w2_sc_u8 = torch.empty((E, H // 64, bpr_I, 32), device=device, dtype=torch.int16)
+    w2_aff_u8 = torch.empty((E, 2), device=device, dtype=torch.float32)
+    op_repack_b4_w2_quant_scales_into(w2_bank, w2_q26_u8, w2_sc_u8, w2_aff_u8, SCALE_MODE_U8_AFFINE)
+
+    w13_q26_u4 = torch.empty_like(w13_q26_ref)
+    w13_sc_u4 = torch.empty((E, inter_dim // 16, bpr_H // 2, 32), device=device, dtype=torch.uint8)
+    w13_aff_u4 = torch.empty((E, 2), device=device, dtype=torch.float32)
+    op_repack_b4_w13_quant_scales_into(w13_bank, w13_q26_u4, w13_sc_u4, w13_aff_u4, SCALE_MODE_U4_AFFINE)
+
+    w2_q26_u4 = torch.empty_like(w2_q26_ref)
+    w2_sc_u4 = torch.empty((E, H // 64, bpr_I, 32), device=device, dtype=torch.uint8)
+    w2_aff_u4 = torch.empty((E, 2), device=device, dtype=torch.float32)
+    op_repack_b4_w2_quant_scales_into(w2_bank, w2_q26_u4, w2_sc_u4, w2_aff_u4, SCALE_MODE_U4_AFFINE)
+
+    # Ternary q26 payload must stay 100% bit-identical across all 3 scale modes!
+    assert torch.equal(w13_q26_ref, w13_q26_u8)
+    assert torch.equal(w13_q26_ref, w13_q26_u4)
+    assert torch.equal(w2_q26_ref, w2_q26_u8)
+    assert torch.equal(w2_q26_ref, w2_q26_u4)
+
+    for imad in (100, 0):
+        moe_b0 = PTQ1MoE(
+            w13_bank, w2_bank, hidden_size=H, intermediate_size=inter_dim,
+            use_fwht128=True, signs_in=signs_in, signs_down=signs_dn,
+            decode_w13_mode=7, decode_w2_mode=13,
+        )
+        moe_fp16 = PTQ1MoE(
+            hidden_size=H, intermediate_size=inter_dim, use_fwht128=True, signs_in=signs_in, signs_down=signs_dn,
+            w13_q26=w13_q26_ref, w13_scales=w13_sc_ref, w2_q26=w2_q26_ref, w2_scales=w2_sc_ref,
+            moe_b4_m2_imad=imad,
+        )
+        moe_u8 = PTQ1MoE(
+            hidden_size=H, intermediate_size=inter_dim, use_fwht128=True, signs_in=signs_in, signs_down=signs_dn,
+            w13_q26=w13_q26_u8, w13_scales=w13_sc_u8, w2_q26=w2_q26_u8, w2_scales=w2_sc_u8,
+            w13_scale_affine=w13_aff_u8, w2_scale_affine=w2_aff_u8, moe_b4_m2_imad=imad,
+        )
+        moe_u4 = PTQ1MoE(
+            hidden_size=H, intermediate_size=inter_dim, use_fwht128=True, signs_in=signs_in, signs_down=signs_dn,
+            w13_q26=w13_q26_u4, w13_scales=w13_sc_u4, w2_q26=w2_q26_u4, w2_scales=w2_sc_u4,
+            w13_scale_affine=w13_aff_u4, w2_scale_affine=w2_aff_u4, moe_b4_m2_imad=imad,
+        )
+
+        # Cover M=1 (single), M=2 (imad=0/100), M=4,8 (v9 unified dp4a + TC), M=16,64 (v35 DB-W13 + v34 slab W2),
+        # and M=512 (v6 16/32/64 fused W13 + bn128 stream-K W2 + t16 DB W2).
+        m_list = (1, 2, 4, 8, 16, 64, 512) if imad == 100 else (2,)
+        for M in m_list:
+            x = (torch.randn((M, H), device=device, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+            logits = torch.randn((M, E), device=device, dtype=torch.float32)
+            vals, ids = torch.topk(logits, K_top, dim=-1)
+            wts = torch.softmax(vals, dim=-1)
+
+            y_ref = moe_fp16(x, ids.to(torch.int32), wts)
+            if M == 1 and imad == 100:
+                y_b0 = moe_b0(x, ids.to(torch.int32), wts)
+                assert torch.equal(y_ref, y_b0), "b4b_10 FP16 decode M=1 must remain bit-identical to B0"
+
+            y_u8 = moe_u8(x, ids.to(torch.int32), wts)
+            y_u4 = moe_u4(x, ids.to(torch.int32), wts)
+            assert torch.isfinite(y_u8).all() and torch.isfinite(y_u4).all()
+
+            denom = y_ref.float().norm().clamp_min(1e-6)
+            rel_u8 = float(((y_u8.float() - y_ref.float()).norm() / denom).item())
+            rel_u4 = float(((y_u4.float() - y_ref.float()).norm() / denom).item())
+            assert rel_u8 < 0.010, f"b4b_10_u8s M={M} imad={imad} rel_err={rel_u8:.5f} >= 1.0%"
+            assert rel_u4 < 0.038, f"b4b_10_u4s M={M} imad={imad} rel_err={rel_u4:.5f} >= 3.8%"
+
+    # Exact dyadic scale-grid proof: U8Affine and U4Affine must match FP16 b4b_10 bit-for-bit on exact grid scales.
+    trits_13_g = torch.randint(-1, 2, (E, 2 * inter_dim, H), device=device, dtype=torch.int8)
+    trits_2_g = torch.randint(-1, 2, (E, H, inter_dim), device=device, dtype=torch.int8)
+
+    for scale_mode, sc_dtype, q_max, base_val, step_val in (
+        (SCALE_MODE_U8_AFFINE, torch.int16, 255, 2.0**-6, 2.0**-14),
+        (SCALE_MODE_U4_AFFINE, torch.uint8, 15, 2.0**-6, 2.0**-10),
+    ):
+        q13 = torch.randint(0, q_max + 1, (E, 2 * inter_dim, bpr_H), device=device, dtype=torch.float32)
+        q13[:, 0, 0] = 0.0
+        q13[:, 0, 1] = float(q_max)
+        sc13_grid = (base_val + q13 * step_val).to(torch.float16)
+
+        q2 = torch.randint(0, q_max + 1, (E, H, bpr_I), device=device, dtype=torch.float32)
+        q2[:, 0, 0] = 0.0
+        q2[:, 0, 1] = float(q_max)
+        sc2_grid = (base_val + q2 * step_val).to(torch.float16)
+
+        b13_g = pack_ptq1_0_from_trits(trits_13_g, sc13_grid)
+        b2_g = pack_ptq1_0_from_trits(trits_2_g, sc2_grid)
+
+        w13_q_fp = torch.empty((E, inter_dim // 16, bpr_H // 2, 1664), device=device, dtype=torch.uint8)
+        w13_s_fp = torch.empty((E, inter_dim // 16, bpr_H // 2, 32), device=device, dtype=torch.int32)
+        op_repack_b4_w13_into(b13_g, w13_q_fp, w13_s_fp, 1)
+
+        w2_q_fp = torch.empty((E, H // 64, bpr_I, 1664), device=device, dtype=torch.uint8)
+        w2_s_fp = torch.empty((E, H // 64, bpr_I, 32), device=device, dtype=torch.int32)
+        op_repack_b4_w2_into(b2_g, w2_q_fp, w2_s_fp, 1)
+
+        w13_q_qt = torch.empty_like(w13_q_fp)
+        w13_s_qt = torch.empty((E, inter_dim // 16, bpr_H // 2, 32), device=device, dtype=sc_dtype)
+        w13_a_qt = torch.empty((E, 2), device=device, dtype=torch.float32)
+        op_repack_b4_w13_quant_scales_into(b13_g, w13_q_qt, w13_s_qt, w13_a_qt, scale_mode)
+
+        w2_q_qt = torch.empty_like(w2_q_fp)
+        w2_s_qt = torch.empty((E, H // 64, bpr_I, 32), device=device, dtype=sc_dtype)
+        w2_a_qt = torch.empty((E, 2), device=device, dtype=torch.float32)
+        op_repack_b4_w2_quant_scales_into(b2_g, w2_q_qt, w2_s_qt, w2_a_qt, scale_mode)
+
+        moe_grid_fp = PTQ1MoE(
+            hidden_size=H, intermediate_size=inter_dim, use_fwht128=True, signs_in=signs_in, signs_down=signs_dn,
+            w13_q26=w13_q_fp, w13_scales=w13_s_fp, w2_q26=w2_q_fp, w2_scales=w2_s_fp, moe_b4_m2_imad=100,
+        )
+        moe_grid_qt = PTQ1MoE(
+            hidden_size=H, intermediate_size=inter_dim, use_fwht128=True, signs_in=signs_in, signs_down=signs_dn,
+            w13_q26=w13_q_qt, w13_scales=w13_s_qt, w2_q26=w2_q_qt, w2_scales=w2_s_qt,
+            w13_scale_affine=w13_a_qt, w2_scale_affine=w2_a_qt, moe_b4_m2_imad=100,
+        )
+
+        for M in (1, 2, 4, 8, 16, 64, 512):
+            x_g = (torch.randn((M, H), device=device, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+            logits_g = torch.randn((M, E), device=device, dtype=torch.float32)
+            vals_g, ids_g = torch.topk(logits_g, K_top, dim=-1)
+            wts_g = torch.softmax(vals_g, dim=-1)
+            y_g_fp = moe_grid_fp(x_g, ids_g.to(torch.int32), wts_g)
+            y_g_qt = moe_grid_qt(x_g, ids_g.to(torch.int32), wts_g)
+            max_abs = float((y_g_qt.float() - y_g_fp.float()).abs().max().item())
+            if M <= 16:
+                assert torch.equal(y_g_qt, y_g_fp), f"dyadic grid mode={scale_mode} M={M} max_abs={max_abs:.3e}"
+            else:
+                assert max_abs < 1e-5, f"dyadic grid stream-K mode={scale_mode} M={M} max_abs={max_abs:.3e}"
