@@ -154,6 +154,8 @@ class _PreparedPhysicalLayer:
             w13_scales=lw.w13_scales,
             w2_q26=lw.w2_q26,
             w2_scales=lw.w2_scales,
+            w13_scale_affine=lw.w13_scale_affine,
+            w2_scale_affine=lw.w2_scale_affine,
             moe_b4_m2_imad=moe_b4_m2_imad,
         )
 

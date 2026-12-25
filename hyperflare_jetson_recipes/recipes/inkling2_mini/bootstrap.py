@@ -91,6 +91,13 @@ from .vision import (
 from .weights import Inkling2MiniWeights
 
 
+MOE_WEIGHT_LAYOUTS = (None, "b0", "b4b_10", "b4b_10_u8s", "b4b_10_u4s")
+# 24 layers * 128 experts * (41,472 w13 + 20,736 w2) = 191,102,976 PTQ1_0 groups;
+# per-expert float2 (base, step) headers add 24 * 2 * 128 * 8 = 49,152 B (48 KiB).
+_MOE_SCALE_GROUPS_TOTAL = 24 * 128 * (2304 * 18 + 2304 * 9)
+_MOE_SCALE_AFFINE_HEADER_BYTES = 24 * 2 * 128 * 2 * 4
+
+
 @dataclass(frozen=True)
 class Inkling2MiniParameters(RecipeParameters):
     """Preparation parameters for Inkling-2-Mini on Jetson SM87."""
@@ -128,7 +135,12 @@ class Inkling2MiniParameters(RecipeParameters):
         metavar="LAYOUT",
         value_type=str,
         scope=ParameterScope.COMBINE,
-        help="MoE weight packing layout ('b4b_10' for zero-expansion split layout, or None for legacy B0)",
+        help=(
+            "MoE weight packing layout ('b4b_10' zero-expansion FP16 scales, "
+            "'b4b_10_u8s' per-expert UINT8 affine scales [-182.20 MiB], "
+            "'b4b_10_u4s' per-expert L2-optimal UINT4 affine scales [-273.33 MiB], "
+            "or None/'b0' for legacy B0)"
+        ),
     )
 
     moe_b4_m2_imad: int = param(
@@ -262,9 +274,10 @@ class Inkling2MiniParameters(RecipeParameters):
             raise UsageError(
                 f"unsupported --kv-mode {resolved.kv_mode!r}; expected one of {KV_MODES}"
             )
-        if resolved.moe_weight_layout not in (None, "b0", "b4b_10"):
+        if resolved.moe_weight_layout not in MOE_WEIGHT_LAYOUTS:
             raise UsageError(
-                f"unsupported --moe-weight-layout {resolved.moe_weight_layout!r}; expected 'b0' or 'b4b_10'"
+                f"unsupported --moe-weight-layout {resolved.moe_weight_layout!r}; "
+                "expected 'b0', 'b4b_10', 'b4b_10_u8s', or 'b4b_10_u4s'"
             )
         if int(resolved.moe_b4_m2_imad) not in (0, 100):
             raise UsageError(
@@ -303,6 +316,12 @@ class Inkling2MiniParameters(RecipeParameters):
         if self.offload_embed_disk:
             qs_b, sc_b = q4_0_embed_row_bytes(2304)
             weights_bytes = max(0, weights_bytes - 200_058 * (qs_b + sc_b))
+        if self.moe_weight_layout == "b4b_10_u8s":
+            weights_bytes = max(0, weights_bytes - (_MOE_SCALE_GROUPS_TOTAL - _MOE_SCALE_AFFINE_HEADER_BYTES))
+        elif self.moe_weight_layout == "b4b_10_u4s":
+            weights_bytes = max(
+                0, weights_bytes - (((_MOE_SCALE_GROUPS_TOTAL * 3) // 2) - _MOE_SCALE_AFFINE_HEADER_BYTES)
+            )
         return weights_bytes
 
     def adjust_rank_costs(self, costs, context):
@@ -998,7 +1017,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     if kv_mode != "k4v8":
         identity_payload["kv_mode"] = kv_mode
     if weights.layers and weights.layers[0].w13_q26 is not None:
-        identity_payload["moe_weight_layout"] = "b4b_10"
+        identity_payload["moe_weight_layout"] = moe_layout or "b4b_10"
         identity_payload["moe_b4_m2_imad"] = int(weights.moe_b4_m2_imad)
     if offload_embed_disk:
         identity_payload["offload_embed_disk"] = True
