@@ -34,6 +34,12 @@
   speculative drafter, default `max_concurrency=1`, `image_concurrency=1`,
   `prefill_chunk=512`, `--mtp-only`, and sparse verification widths
   `(1, 2, 4, 6, 8, 12, 16)`).
+- `hyperflare_jetson_recipes/recipes/z_image_turbo_sm87/` — experimental SM87
+  `Q4_G128` (`IMMA.16832`) + `Q4_0` embedding + feathered tiled BF16 VAE recipe
+  for `Tongyi-MAI/Z-Image-Turbo` (`z-image-turbo-sm87`, 9 canvases up to
+  `1344x768` / `640x1408` sized for 8 GiB Jetson Orin Nano).
+- `hyperflare_jetson_recipes/tools/pack_diffusion_q4_sm87.py` — offline CPU
+  shard-by-shard `Q4_G128` pre-packer for SM87 diffusion models.
 - `hyperflare_jetson_recipes/cli.py` — `ignition-jetson` CLI wrapper over
   `ignition.cli.main`.
 - `hyperflare_jetson_recipes/gguf_reader.py` — lightweight GGUF checkpoint
