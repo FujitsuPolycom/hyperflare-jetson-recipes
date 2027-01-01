@@ -12,6 +12,14 @@ dependencies = [
     "ignition",
 ]
 
+[project.optional-dependencies]
+diffusion = [
+    "diffusers>=0.43.0,<1",
+    "transformers",
+    "safetensors",
+    "tokenizers",
+]
+
 [project.scripts]
 ignition-jetson = "hyperflare_jetson_recipes.cli:main"
 
