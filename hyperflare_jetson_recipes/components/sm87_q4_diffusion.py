@@ -60,6 +60,11 @@ Q4_G128_FORMAT_VERSION = "hyperflare_q4_g128_v1"
 _ZIMG_DIT_BLOCK_ROOTS = frozenset({"layers", "noise_refiner", "context_refiner"})
 _ZIMG_ATTN_LEAF = frozenset({"to_q", "to_k", "to_v"})
 _ZIMG_FFN_LEAF = frozenset({"w1", "w2", "w3"})
+_FLUX2_DOUBLE_ATTN_LEAF = frozenset(
+    {"to_q", "to_k", "to_v", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"}
+)
+_FLUX2_DOUBLE_FF_LEAF = frozenset({"linear_in", "linear_out"})
+_FLUX2_SINGLE_ATTN_LEAF = frozenset({"to_qkv_mlp_proj", "to_out"})
 _QWEN3_ATTN_LEAF = frozenset({"q_proj", "k_proj", "v_proj", "o_proj"})
 _QWEN3_MLP_LEAF = frozenset({"gate_proj", "up_proj", "down_proj"})
 
@@ -82,6 +87,26 @@ def is_z_image_transformer_q4_linear(module_name: str) -> bool:
         return len(parts) == 4 and parts[3] in _ZIMG_FFN_LEAF
     if parts[2] == "adaLN_modulation":
         return len(parts) == 4 and parts[3] == "0"
+    return False
+
+
+def is_flux2_transformer_q4_linear(module_name: str) -> bool:
+    """Return True when `module_name` is a FLUX.2-klein DiT linear eligible for Q4_G128."""
+    if module_name == "context_embedder":
+        return True
+    parts = module_name.split(".")
+    if len(parts) < 4 or not parts[1].isdigit():
+        return False
+    if parts[0] == "transformer_blocks":
+        if parts[2] == "attn":
+            return (len(parts) == 4 and parts[3] in _FLUX2_DOUBLE_ATTN_LEAF) or (
+                len(parts) == 5 and parts[3] == "to_out" and parts[4] == "0"
+            )
+        if parts[2] in ("ff", "ff_context"):
+            return len(parts) == 4 and parts[3] in _FLUX2_DOUBLE_FF_LEAF
+        return False
+    if parts[0] == "single_transformer_blocks":
+        return parts[2] == "attn" and len(parts) == 4 and parts[3] in _FLUX2_SINGLE_ATTN_LEAF
     return False
 
 

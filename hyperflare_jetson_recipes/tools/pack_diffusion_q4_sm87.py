@@ -33,6 +33,7 @@ from hyperflare_jetson_recipes.components.sm87_q4_diffusion import (
     discover_component_shards,
     drop_file_page_cache,
     is_dropped_qwen3_key,
+    is_flux2_transformer_q4_linear,
     is_qwen3_text_encoder_q4_linear,
     is_z_image_transformer_q4_linear,
     q4_0_tensor_bytes,
@@ -71,6 +72,13 @@ MODEL_SPECS: dict[str, ModelPackSpec] = {
         is_dit_q4_linear=is_z_image_transformer_q4_linear,
         default_max_text_layers=None,
         default_include_vae_encoder=False,
+    ),
+    "flux2-klein-4b": ModelPackSpec(
+        name="flux2-klein-4b",
+        source_repository="black-forest-labs/FLUX.2-klein-4B",
+        is_dit_q4_linear=is_flux2_transformer_q4_linear,
+        default_max_text_layers=27,
+        default_include_vae_encoder=True,
     ),
 }
 
