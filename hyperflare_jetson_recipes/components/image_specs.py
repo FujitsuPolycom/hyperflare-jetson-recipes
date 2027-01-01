@@ -47,3 +47,20 @@ QWEN35_IMAGE_SPEC = ImageProcessorSpec(
     },
     extract=_extract_qwen,
 )
+
+
+def _extract_flux2_klein(_image, model):
+    return {
+        "min_pixels": 65536,
+        "max_pixels": 768 * 768,
+        "position_side": 48,
+        "image_token_id": int(model["image_token_id"]),
+        "video_token_id": int(model["video_token_id"]),
+    }
+
+
+FLUX2_KLEIN_IMAGE_SPEC = ImageProcessorSpec(
+    profile="qwen",
+    label="FLUX.2-klein",
+    extract=_extract_flux2_klein,
+)
